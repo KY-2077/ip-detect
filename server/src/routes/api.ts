@@ -1,0 +1,220 @@
+import type { FastifyInstance } from 'fastify';
+import { getAllSitesMeta } from '../adapters/index.js';
+import { detectAvailableBrowsers, resetBrowserProfile } from '../core/browserManager.js';
+import { isValidIp, resolveIpProfile } from '../core/ipResolver.js';
+import { detectWindowsSystemProxy } from '../core/proxyManager.js';
+import { buildOfflineHtmlReport } from '../core/reportExporter.js';
+import {
+  getTaskById,
+  retrySiteInTask,
+  startDetectTask,
+  subscribeTask,
+} from '../core/taskScheduler.js';
+import {
+  clearAllHistory,
+  deleteTaskFromHistory,
+  loadHistory,
+} from '../storage/historyStore.js';
+import type { DetectMode, EngineSettings, ProxyConfig } from '../types.js';
+
+export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
+  /** 获取全部 14 个站点元数据 */
+  app.get('/api/sites', async () => {
+    return { sites: getAllSitesMeta() };
+  });
+
+  /** 探测当前系统网络代理与可用浏览器引擎 */
+  app.get('/api/network-status', async () => {
+    const [systemProxy, availableBrowsers] = await Promise.all([
+      detectWindowsSystemProxy(),
+      Promise.resolve(detectAvailableBrowsers()),
+    ]);
+    return {
+      systemProxy,
+      availableBrowsers,
+      recommendedBrowser: availableBrowsers[0]?.name || '未检测到可用浏览器',
+    };
+  });
+
+  /** 快速获取本机当前出口 IP（不走自定义代理） */
+  app.get('/api/my-ip', async (_req, reply) => {
+    try {
+      const result = await resolveIpProfile({});
+      return result;
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : '获取本机出口 IP 失败',
+      });
+    }
+  });
+
+  /** 测试自定义代理连通性并返回代理出口 IP 与延迟 */
+  app.post<{ Body: { proxy?: ProxyConfig } }>('/api/proxy/test', async (req, reply) => {
+    try {
+      const result = await resolveIpProfile({ proxy: req.body?.proxy });
+      return { ok: true, ...result };
+    } catch (err) {
+      return reply.code(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : '代理连接失败',
+      });
+    }
+  });
+
+  /** 发起多源 IP 检测任务 */
+  app.post<{
+    Body: {
+      mode: DetectMode;
+      ip?: string;
+      siteIds: string[];
+      proxy?: ProxyConfig;
+      settings?: EngineSettings;
+    };
+  }>('/api/tasks', async (req, reply) => {
+    const { mode, ip, siteIds, proxy, settings } = req.body || {};
+    if (mode !== 'custom' && mode !== 'local') {
+      return reply.code(400).send({ error: '无效的检测模式' });
+    }
+    if (mode === 'custom' && (!ip || !isValidIp(ip))) {
+      return reply.code(400).send({ error: '请输入合法的 IPv4 或 IPv6 地址' });
+    }
+    if (!Array.isArray(siteIds) || siteIds.length === 0) {
+      return reply.code(400).send({ error: '请至少选择一个检测站点' });
+    }
+
+    try {
+      const task = await startDetectTask({ mode, ip, siteIds, proxy, settings });
+      return { task };
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : '创建检测任务失败',
+      });
+    }
+  });
+
+  /** 获取任务快照 */
+  app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId', async (req, reply) => {
+    const task = await getTaskById(req.params.taskId);
+    if (!task) {
+      return reply.code(404).send({ error: '任务不存在' });
+    }
+    return { task };
+  });
+
+  /** SSE 实时推送任务与各站点进度 */
+  app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId/stream', async (req, reply) => {
+    const { taskId } = req.params;
+    const task = await getTaskById(taskId);
+    if (!task) {
+      return reply.code(404).send({ error: '任务不存在' });
+    }
+
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+
+    const sendEvent = (event: string, data: unknown) => {
+      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // 连接建立后立刻下发当前完整快照
+    sendEvent('snapshot', task);
+
+    if (task.status === 'completed') {
+      sendEvent('task_done', task);
+      reply.raw.end();
+      return reply;
+    }
+
+    const unsubscribe = subscribeTask(taskId, (eventName, payload) => {
+      sendEvent(eventName, payload);
+      if (eventName === 'task_done') {
+        unsubscribe();
+        reply.raw.end();
+      }
+    });
+
+    req.raw.on('close', () => {
+      unsubscribe();
+    });
+
+    return reply;
+  });
+
+  /** 单个站点重试（headless） */
+  app.post<{ Params: { taskId: string; siteId: string } }>(
+    '/api/tasks/:taskId/sites/:siteId/retry',
+    async (req, reply) => {
+      try {
+        await retrySiteInTask(req.params.taskId, req.params.siteId, true);
+        const task = await getTaskById(req.params.taskId);
+        return { task };
+      } catch (err) {
+        return reply.code(500).send({
+          error: err instanceof Error ? err.message : '重试失败',
+        });
+      }
+    },
+  );
+
+  /** 单个站点弹出可见窗口进行人工验证并自动重截 */
+  app.post<{ Params: { taskId: string; siteId: string } }>(
+    '/api/tasks/:taskId/sites/:siteId/manual',
+    async (req, reply) => {
+      try {
+        await retrySiteInTask(req.params.taskId, req.params.siteId, false);
+        const task = await getTaskById(req.params.taskId);
+        return { task };
+      } catch (err) {
+        return reply.code(500).send({
+          error: err instanceof Error ? err.message : '人工验证流程失败',
+        });
+      }
+    },
+  );
+
+  /** 一键导出单文件离线 HTML 报告 */
+  app.get<{ Params: { taskId: string } }>(
+    '/api/tasks/:taskId/export/html',
+    async (req, reply) => {
+      const task = await getTaskById(req.params.taskId);
+      if (!task) {
+        return reply.code(404).send({ error: '任务不存在' });
+      }
+      const html = await buildOfflineHtmlReport(task);
+      const safeIp = task.targetIp.replace(/[^0-9a-zA-Z._-]/g, '_');
+      reply.header('Content-Type', 'text/html; charset=utf-8');
+      reply.header(
+        'Content-Disposition',
+        `attachment; filename="ip-detect-${safeIp}.html"`,
+      );
+      return reply.send(html);
+    },
+  );
+
+  /** 重置持久化浏览器 Profile（清空 Cookie 与浏览器缓存） */
+  app.post('/api/browser/reset', async () => {
+    await resetBrowserProfile();
+    return { ok: true };
+  });
+
+  /** 获取本地保留的最新记录 */
+  app.get('/api/history', async () => {
+    const history = await loadHistory();
+    return { history };
+  });
+
+  /** 一键清空全部本地缓存截图与记录 */
+  app.delete('/api/history', async () => {
+    await clearAllHistory();
+    return { ok: true };
+  });
+
+  /** 删除指定历史任务 */
+  app.delete<{ Params: { taskId: string } }>('/api/history/:taskId', async (req) => {
+    await deleteTaskFromHistory(req.params.taskId);
+    return { ok: true };
+  });
+}

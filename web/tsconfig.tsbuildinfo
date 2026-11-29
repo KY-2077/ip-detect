@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/historydrawer.tsx","./src/components/imagelightbox.tsx","./src/components/proxymodal.tsx","./src/components/settingsmodal.tsx","./src/components/sitecard.tsx","./src/components/splitreaderview.tsx","./src/components/summarytable.tsx"],"version":"5.9.3"}

@@ -1,0 +1,347 @@
+import type { Page } from 'playwright';
+import type { SiteSummary } from '../types.js';
+import { COMMON_CLEANUP_CSS, type SiteAdapter } from './base.js';
+
+/** 1. ip.net.coffee（本机模式进入 Claude AI IP 检测页；指定 IP 模式进入 /ip/ 评分页并自动输入查询） */
+export const ipNetCoffeeAdapter: SiteAdapter = {
+  meta: {
+    id: 'ip-net-coffee',
+    name: 'IP.net.coffee',
+    url: 'https://ip.net.coffee/claude/',
+    domain: 'ip.net.coffee',
+    category: 'comprehensive',
+    description: '本机模式展示 Claude AI IP 检测页；指定 IP 模式自动执行 IP 深度评分查询',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: (mode) =>
+    mode === 'local' ? 'https://ip.net.coffee/claude/' : 'https://ip.net.coffee/ip/',
+  performSearch: async (page: Page, ip: string, mode) => {
+    if (mode !== 'custom' || !ip) return;
+    const input = page.locator('#ip-input').first();
+    if (await input.isVisible({ timeout: 6000 }).catch(() => false)) {
+      await input.fill(ip);
+      const searchBtn = page.locator('#search-btn').first();
+      if (await searchBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await searchBtn.click();
+      } else {
+        await input.press('Enter');
+      }
+      // 等待页面正文中出现目标 IP 的查询结果
+      await page
+        .waitForFunction(
+          (target) => (document.body?.innerText || '').includes(target),
+          ip,
+          { timeout: 10000 },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(2000);
+    }
+  },
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    // 若在 Claude 检测页，等待 CLAUDE AI出口IP 渲染出具体 IP 地址后再截图
+    if (page.url().includes('/claude')) {
+      await page
+        .waitForFunction(
+          () => /CLAUDE AI出口IP\s*(?:\d{1,3}\.){3}\d{1,3}/i.test(document.body?.innerText || ''),
+          undefined,
+          { timeout: 9000 },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(2000);
+    } else {
+      await page.waitForTimeout(3500);
+    }
+  },
+  cleanupCss: COMMON_CLEANUP_CSS,
+  clipSelectors: ['main', '.container', '#app'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => document.body?.innerText || '');
+      const claudeIpMatch = text.match(/CLAUDE AI出口IP\s*([\d.:a-fA-F]+)/i);
+      // 跳过刻度条 "0 高危 25 50 75 100 可信"，精准提取真实分数
+      const stripped = text.replace(/0\s*高危[\s\S]{0,60}?100\s*可信/g, '');
+      const trustMatch =
+        stripped.match(/TRUST SCORE[^\d]*(\d{1,3})/i) ||
+        stripped.match(/\b(\d{1,3})\s*(?:极度纯净|非常纯净|纯净|良好|可信|一般|中等|风险|高危)/);
+      const score = trustMatch ? Number(trustMatch[1]) : null;
+      let riskLevel: SiteSummary['riskLevel'] = 'unknown';
+      if (score !== null) {
+        riskLevel = score >= 80 ? 'low' : score >= 50 ? 'medium' : 'high';
+      }
+      const tags: string[] = [];
+      if (text.includes('家庭住宅IP')) tags.push('家庭住宅 IP');
+      else if (text.includes('机房')) tags.push('机房 IP');
+      if (text.includes('原生 IP')) tags.push('原生 IP');
+      if (claudeIpMatch) tags.push(`Claude出口 ${claudeIpMatch[1]}`);
+
+      return {
+        riskLevel,
+        scoreText: score !== null ? `信任分 ${score}/100` : undefined,
+        tags: tags.slice(0, 3),
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** 2. ipinfo.io（统一按目标 IP 查询，避免 Clash 分流导致测出不一致的出口） */
+export const ipinfoAdapter: SiteAdapter = {
+  meta: {
+    id: 'ipinfo',
+    name: 'IPinfo.io',
+    url: 'https://ipinfo.io/',
+    domain: 'ipinfo.io',
+    category: 'geo',
+    description: '权威 IP 归属地、ASN、隐私/托管与路由信息',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: (_mode, ip) =>
+    ip ? `https://ipinfo.io/${encodeURIComponent(ip)}` : 'https://ipinfo.io/',
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForSelector('main', { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(2500);
+  },
+  cleanupCss: `${COMMON_CLEANUP_CSS}
+    header, nav { position: static !important; }
+  `,
+  clipSelectors: ['main', '#block-summary', 'section'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      const tags: string[] = [];
+      let riskLevel: SiteSummary['riskLevel'] = 'low';
+      if (/\bVPN Detected\b|\bProxy Detected\b/i.test(text)) {
+        tags.push('代理/VPN 标记');
+        riskLevel = 'high';
+      } else if (/\bVPN Not Detected\b/i.test(text)) {
+        tags.push('无 VPN 标记');
+      }
+      // 精准读取 AS Type 字段，避免正文里其他地方的 hosting 词误判
+      const asTypeMatch = text.match(/AS Type\s+([^\n]+)/i);
+      if (asTypeMatch?.[1]) {
+        const asType = asTypeMatch[1].trim();
+        tags.push(`AS: ${asType}`);
+        if (/hosting|datacenter|cloud/i.test(asType) && riskLevel === 'low') {
+          riskLevel = 'medium';
+        }
+      }
+      const asnMatch = text.match(/\bAS\d+\b/);
+      return {
+        riskLevel,
+        isp: asnMatch ? asnMatch[0] : undefined,
+        tags: tags.length > 0 ? tags : ['归属地/ASN'],
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** 3. ping0.cc/ip */
+export const ping0Adapter: SiteAdapter = {
+  meta: {
+    id: 'ping0',
+    name: 'Ping0.cc',
+    url: 'https://ping0.cc/ip',
+    domain: 'ping0.cc',
+    category: 'risk',
+    description: 'IP 风控值、原生/广播判定、家庭宽带与共享人数检测',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: (_mode, ip) =>
+    ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/ip',
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForTimeout(3500);
+  },
+  cleanupCss: COMMON_CLEANUP_CSS,
+  clipSelectors: ['.content', 'main', '.container', 'table'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      const scoreMatch = text.match(/(\d{1,3})\s*%/);
+      const score = scoreMatch ? Number(scoreMatch[1]) : null;
+      let riskLevel: SiteSummary['riskLevel'] = 'unknown';
+      if (score !== null) {
+        riskLevel = score <= 25 ? 'low' : score <= 60 ? 'medium' : 'high';
+      }
+      const tags: string[] = [];
+      if (text.includes('原生 IP') || text.includes('原生IP')) tags.push('原生 IP');
+      else if (text.includes('广播 IP') || text.includes('广播IP')) tags.push('广播 IP');
+      if (text.includes('家庭宽带') || text.includes('住宅')) tags.push('住宅/家宽');
+      else if (text.includes('机房') || text.includes('IDC')) tags.push('机房 IDC');
+      return {
+        riskLevel,
+        scoreText: score !== null ? `风险值 ${score}%` : undefined,
+        tags: tags.slice(0, 3),
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** 4. scamalytics.com/ip */
+export const scamalyticsAdapter: SiteAdapter = {
+  meta: {
+    id: 'scamalytics',
+    name: 'Scamalytics',
+    url: 'https://scamalytics.com/ip',
+    domain: 'scamalytics.com',
+    category: 'risk',
+    description: '国际主流欺诈分（Fraud Score）与高危代理黑名单评分',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: (_mode, ip) =>
+    ip ? `https://scamalytics.com/ip/${encodeURIComponent(ip)}` : 'https://scamalytics.com/ip',
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForSelector('.score, .panel_title, table', { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(1500);
+  },
+  cleanupCss: `${COMMON_CLEANUP_CSS}
+    .ad, [class*="advert" i]:not(html):not(body) { display: none !important; }
+  `,
+  clipSelectors: ['.panel_body', '#main', 'main', '.container'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      const scoreMatch =
+        text.match(/Fraud Score:\s*(\d{1,3})/i) || text.match(/\b(\d{1,3})\s*\/\s*100\b/);
+      const score = scoreMatch ? Number(scoreMatch[1]) : null;
+      let riskLevel: SiteSummary['riskLevel'] = 'unknown';
+      if (score !== null) {
+        riskLevel = score <= 25 ? 'low' : score <= 65 ? 'medium' : 'high';
+      }
+      const tags: string[] = [];
+      if (/Low Risk/i.test(text)) tags.push('Low Risk');
+      else if (/Medium Risk/i.test(text)) tags.push('Medium Risk');
+      else if (/High Risk|Very High Risk/i.test(text)) tags.push('High Risk');
+      return {
+        riskLevel,
+        scoreText: score !== null ? `Fraud Score: ${score}/100` : undefined,
+        tags,
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** 5. ippure.com */
+export const ippureAdapter: SiteAdapter = {
+  meta: {
+    id: 'ippure',
+    name: 'IPPure',
+    url: 'https://ippure.com/',
+    domain: 'ippure.com',
+    category: 'risk',
+    description: 'IP 纯净度评分、住宅/机房属性与风险画像检测',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: () => 'https://ippure.com/',
+  performSearch: async (page: Page, ip: string) => {
+    if (!ip) return;
+    // 先等待页面初始自动回填本机 IP 完成，避免刚填完被前端覆盖
+    await page.waitForTimeout(2200);
+    const input = page
+      .locator('input[type="text"], input[type="search"], input[placeholder*="IP" i], input')
+      .first();
+    if (await input.isVisible({ timeout: 5000 }).catch(() => false)) {
+      await input.click();
+      await input.fill(ip);
+      const searchBtn = page
+        .locator('button:has-text("Search"), button:has-text("查询"), button[type="submit"]')
+        .first();
+      if (await searchBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await searchBtn.click();
+      } else {
+        await input.press('Enter');
+      }
+      // 等待页面结果区域刷新为目标 IP
+      await page
+        .waitForFunction(
+          (target) => (document.body?.innerText || '').includes(target),
+          ip,
+          { timeout: 10000 },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(2000);
+    }
+  },
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForTimeout(2000);
+  },
+  cleanupCss: COMMON_CLEANUP_CSS,
+  clipSelectors: ['main', '#app', '.container'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      // 精准提取 IPPure 系数（0~100，越低越纯净），避免误抓人机流量比百分比
+      const scoreMatch = text.match(/IPPure系数[^\d]*(\d{1,3})\s*%/i);
+      const score = scoreMatch ? Number(scoreMatch[1]) : null;
+      const tags: string[] = [];
+      if (/住宅IP|住宅|Residential/i.test(text)) tags.push('住宅 IP');
+      else if (/机房IP|机房|Data\s*Center|Hosting/i.test(text)) tags.push('机房 IP');
+      if (/原生IP|原生|Native/i.test(text)) tags.push('原生 IP');
+      return {
+        riskLevel: score !== null ? (score <= 25 ? 'low' : score <= 60 ? 'medium' : 'high') : 'unknown',
+        scoreText: score !== null ? `IPPure 系数 ${score}%` : undefined,
+        tags: tags.slice(0, 3),
+      };
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** 6. ip.sb（免验证、原生支持本机出口与任意指定 IP 直达查询） */
+export const ipSbAdapter: SiteAdapter = {
+  meta: {
+    id: 'ip-sb',
+    name: 'IP.SB',
+    url: 'https://ip.sb/',
+    domain: 'ip.sb',
+    category: 'geo',
+    description: '极速免验证 IP 归属地、ASN、ISP 与经纬度查询（全模式直达）',
+    supportsCustomIp: true,
+    implemented: true,
+    defaultEnabled: true,
+  },
+  buildUrl: (_mode, ip) =>
+    ip ? `https://ip.sb/ip/${encodeURIComponent(ip)}` : 'https://ip.sb/',
+  waitForReady: async (page: Page) => {
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForTimeout(2500);
+  },
+  cleanupCss: COMMON_CLEANUP_CSS,
+  clipSelectors: ['main', '.container', 'table'],
+  extractSummary: async (page: Page): Promise<SiteSummary | null> => {
+    try {
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      const asnMatch = text.match(/\bAS\d+\b/);
+      const orgMatch = text.match(/(?:ISP|组织|Organization)\s+([^\n]+)/i);
+      return {
+        riskLevel: 'low',
+        isp: asnMatch?.[0],
+        tags: orgMatch?.[1] ? [orgMatch[1].trim().slice(0, 26)] : ['GeoIP / ASN'],
+      };
+    } catch {
+      return null;
+    }
+  },
+};

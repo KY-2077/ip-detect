@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+release/
+Antigravity/
+electron/app-web/
+electron/app-server/
+.env
+*.log
+.DS_Store

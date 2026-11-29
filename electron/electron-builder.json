@@ -1,0 +1,51 @@
+{
+  "appId": "com.ipdetect.desktop",
+  "productName": "IP Detect",
+  "directories": {
+    "output": "../release"
+  },
+  "asar": true,
+  "compression": "maximum",
+  "afterPack": "scripts/after-pack.cjs",
+  "files": [
+    "main.cjs",
+    "assets/icon.ico",
+    "app-web/**/*",
+    "app-server/**/*",
+    "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}",
+    "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}",
+    "!**/node_modules/**/*.d.ts",
+    "!**/node_modules/**/*.map",
+    "!**/node_modules/.bin"
+  ],
+  "win": {
+    "icon": "assets/icon.ico",
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      },
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "artifactName": "IP-Detect-${version}-${arch}-${target}.${ext}"
+  },
+  "portable": {
+    "artifactName": "IP-Detect-Portable-${version}-x64.exe"
+  },
+  "nsis": {
+    "guid": "b7f9d4c2-8a31-4e6b-9f12-7c4d8e2a1099",
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": true,
+    "include": "installer.nsh",
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "installerIcon": "assets/icon.ico",
+    "uninstallerIcon": "assets/icon.ico",
+    "artifactName": "IP-Detect-Setup-${version}-x64.exe"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "ip-detect-desktop",
+  "version": "1.0.0",
+  "description": "IP Detect — 多源 IP 纯净度检测与可视化聚合工具",
+  "author": "IP Detect",
+  "main": "main.cjs",
+  "scripts": {
+    "prepare-bundle": "node scripts/bundle-app.mjs",
+    "pack": "npm run prepare-bundle && electron-builder --dir",
+    "dist": "npm run prepare-bundle && electron-builder --win --x64"
+  },
+  "dependencies": {
+    "playwright-core": "^1.51.1",
+    "playwright": "^1.51.1"
+  },
+  "devDependencies": {
+    "electron": "^35.1.2",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.25.0"
+  }
+}
