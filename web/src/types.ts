@@ -99,3 +99,41 @@ export interface DetectTask {
   completedSites: number;
   results: SiteResult[];
 }
+
+export type DesktopMode = 'setup' | 'portable' | 'dev' | 'web';
+
+export interface UpdateSettings {
+  autoCheckOnStartup: boolean;
+  ignoredVersion: string | null;
+}
+
+export interface UpdateDownloadState {
+  status: 'idle' | 'downloading' | 'ready' | 'error';
+  version: string | null;
+  assetName: string | null;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  filePath: string | null;
+  error: string | null;
+}
+
+export interface UpdateInfoResponse {
+  currentVersion: string;
+  desktopMode: DesktopMode;
+  settings: UpdateSettings;
+  download: UpdateDownloadState;
+}
+
+export interface UpdateCheckResult {
+  hasUpdate: boolean;
+  isIgnored: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+}

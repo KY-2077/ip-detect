@@ -18,20 +18,26 @@ import {
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  checkForUpdatesApi,
   clearAllCache,
   createDetectTask,
   fetchHistory,
   fetchMyIp,
   fetchNetworkStatus,
   fetchSites,
+  fetchUpdateInfo,
   getExportHtmlUrl,
+  installUpdateApi,
   resetBrowserState,
   retrySite,
+  saveUpdateSettingsApi,
   shutdownBackendServer,
+  startUpdateDownloadApi,
   triggerManualVerify,
 } from './api';
 import { ImageLightbox } from './components/ImageLightbox';
@@ -40,7 +46,9 @@ import { SettingsModal } from './components/SettingsModal';
 import { SiteCard } from './components/SiteCard';
 import { SplitReaderView } from './components/SplitReaderView';
 import { SummaryTable } from './components/SummaryTable';
+import { UpdateModal } from './components/UpdateModal';
 import type {
+  DesktopMode,
   DetectMode,
   DetectTask,
   EngineSettings,
@@ -48,6 +56,9 @@ import type {
   ProxyConfig,
   SiteMeta,
   SiteResult,
+  UpdateCheckResult,
+  UpdateDownloadState,
+  UpdateSettings,
 } from './types';
 
 const DEFAULT_PROXY: ProxyConfig = {
@@ -99,7 +110,154 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState('1.0.2');
+  const [desktopMode, setDesktopMode] = useState<DesktopMode>('web');
+  const [updateSettings, setUpdateSettings] = useState<UpdateSettings>({
+    autoCheckOnStartup: true,
+    ignoredVersion: null,
+  });
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateDownloadState, setUpdateDownloadState] = useState<UpdateDownloadState>({
+    status: 'idle',
+    version: null,
+    assetName: null,
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    filePath: null,
+    error: null,
+  });
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installUpdateMessage, setInstallUpdateMessage] = useState<string | null>(null);
+
   const eventSourceRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const info = await fetchUpdateInfo();
+          if (cancelled) return;
+          setAppVersion(info.currentVersion);
+          setDesktopMode(info.desktopMode);
+          setUpdateSettings(info.settings);
+          setUpdateDownloadState(info.download);
+
+          if (info.settings.autoCheckOnStartup) {
+            const result = await checkForUpdatesApi();
+            if (cancelled) return;
+            setUpdateCheckResult(result);
+            if (result.hasUpdate && !result.isIgnored) {
+              setUpdateModalOpen(true);
+            }
+          }
+        } catch {
+          // 启动静默检查失败不打扰用户正常使用
+        }
+      })();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (updateDownloadState.status !== 'downloading') return;
+    const timer = window.setInterval(() => {
+      void fetchUpdateInfo()
+        .then((info) => {
+          setUpdateDownloadState(info.download);
+        })
+        .catch(() => {});
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [updateDownloadState.status]);
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateCheckError(null);
+    setInstallUpdateMessage(null);
+    try {
+      const [info, result] = await Promise.all([fetchUpdateInfo(), checkForUpdatesApi()]);
+      setAppVersion(info.currentVersion);
+      setDesktopMode(info.desktopMode);
+      setUpdateSettings(info.settings);
+      setUpdateDownloadState(info.download);
+      setUpdateCheckResult(result);
+    } catch (err) {
+      setUpdateCheckError(err instanceof Error ? err.message : '检查更新失败，请检查网络连接');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleOpenUpdateModal = () => {
+    setMoreMenuOpen(false);
+    setUpdateModalOpen(true);
+    void handleCheckUpdates();
+  };
+
+  const handleStartUpdateDownload = async () => {
+    if (!updateCheckResult?.downloadUrl || !updateCheckResult.assetName) return;
+    setInstallUpdateMessage(null);
+    try {
+      const res = await startUpdateDownloadApi({
+        version: updateCheckResult.latestVersion,
+        assetName: updateCheckResult.assetName,
+        downloadUrl: updateCheckResult.downloadUrl,
+        expectedSize: updateCheckResult.assetSize,
+      });
+      setUpdateDownloadState(res.download);
+    } catch (err) {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : '启动下载失败',
+      }));
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    try {
+      const res = await installUpdateApi();
+      setInstallUpdateMessage(res.message);
+    } catch (err) {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : '启动安装失败',
+      }));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
+  const handleIgnoreUpdateVersion = async (version: string) => {
+    try {
+      const res = await saveUpdateSettingsApi({ ignoredVersion: version });
+      setUpdateSettings(res.settings);
+      setUpdateCheckResult((prev) => (prev ? { ...prev, isIgnored: true } : prev));
+      setUpdateModalOpen(false);
+      setInfoBanner(`已忽略 v${version} 的启动提醒，后续可在右上角菜单手动检查更新。`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '保存设置失败');
+    }
+  };
+
+  const handleToggleAutoCheck = async (enabled: boolean) => {
+    try {
+      const res = await saveUpdateSettingsApi({ autoCheckOnStartup: enabled });
+      setUpdateSettings(res.settings);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '保存设置失败');
+    }
+  };
 
   useEffect(() => {
     void (async () => {
@@ -447,7 +605,24 @@ export function App() {
               </button>
 
               {moreMenuOpen && (
-                <div className="absolute right-0 mt-2 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl">
+                <div className="absolute right-0 mt-2 w-52 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={handleOpenUpdateModal}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-blue-50 hover:text-blue-700"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sparkles className="h-3.5 w-3.5 text-blue-600" />
+                      检查更新
+                    </span>
+                    <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      v{appVersion}
+                      {updateCheckResult?.hasUpdate && !updateCheckResult.isIgnored && (
+                        <span className="h-2 w-2 rounded-full bg-blue-600" />
+                      )}
+                    </span>
+                  </button>
+                  <div className="my-1 h-px bg-slate-100" />
                   <button
                     type="button"
                     onClick={handleResetBrowser}
@@ -970,6 +1145,25 @@ export function App() {
         initialMode={lightboxState.mode}
         onClose={() => setLightboxState((s) => ({ ...s, siteId: null }))}
         onSelectSite={(siteId) => setLightboxState((s) => ({ ...s, siteId }))}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
+        currentVersion={appVersion}
+        desktopMode={desktopMode}
+        settings={updateSettings}
+        checking={checkingUpdate}
+        checkError={updateCheckError}
+        checkResult={updateCheckResult}
+        downloadState={updateDownloadState}
+        installing={installingUpdate}
+        installMessage={installUpdateMessage}
+        onCheckNow={() => void handleCheckUpdates()}
+        onStartDownload={() => void handleStartUpdateDownload()}
+        onInstallNow={() => void handleInstallUpdate()}
+        onIgnoreVersion={(ver) => void handleIgnoreUpdateVersion(ver)}
+        onToggleAutoCheck={(enabled) => void handleToggleAutoCheck(enabled)}
       />
     </div>
   );

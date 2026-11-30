@@ -50,6 +50,18 @@ async function startEmbeddedBackend() {
   process.env.WEB_DIST_DIR = webDistDir;
   process.env.HOST = '127.0.0.1';
   process.env.PORT = '0';
+  process.env.IP_DETECT_APP_VERSION = app.getVersion();
+  process.env.IP_DETECT_DESKTOP_MODE = process.env.PORTABLE_EXECUTABLE_DIR
+    ? 'portable'
+    : app.isPackaged
+      ? 'setup'
+      : 'dev';
+  process.env.IP_DETECT_EXEC_PATH = process.execPath;
+
+  globalThis.__ipDetectQuitForUpdate = () => {
+    isQuitting = true;
+    app.exit(0);
+  };
 
   const serverEntryUrl = pathToFileURL(path.join(__dirname, 'app-server', 'server.mjs')).href;
   const serverModule = await import(serverEntryUrl);

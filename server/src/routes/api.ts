@@ -5,6 +5,16 @@ import { isValidIp, resolveIpProfile } from '../core/ipResolver.js';
 import { detectWindowsSystemProxy } from '../core/proxyManager.js';
 import { buildOfflineHtmlReport } from '../core/reportExporter.js';
 import {
+  applyDownloadedUpdate,
+  checkForUpdates,
+  getAppVersion,
+  getDesktopMode,
+  getDownloadState,
+  loadUpdateSettings,
+  saveUpdateSettings,
+  startUpdateDownload,
+} from '../core/updater.js';
+import {
   getTaskById,
   retrySiteInTask,
   startDetectTask,
@@ -230,5 +240,66 @@ export async function registerApiRoutes(
       }, 150);
     }
     return { ok: true, isDesktop };
+  });
+
+  /** 获取应用当前版本、运行模式、更新偏好与下载状态 */
+  app.get('/api/update/info', async () => {
+    const settings = await loadUpdateSettings();
+    return {
+      currentVersion: getAppVersion(),
+      desktopMode: getDesktopMode(),
+      settings,
+      download: getDownloadState(),
+    };
+  });
+
+  /** 保存更新偏好（如启动自动检查开关、忽略特定版本） */
+  app.post<{ Body: { autoCheckOnStartup?: boolean; ignoredVersion?: string | null } }>(
+    '/api/update/settings',
+    async (req) => {
+      const settings = await saveUpdateSettings(req.body || {});
+      return { ok: true, settings };
+    },
+  );
+
+  /** 联网检查 GitHub Release 最新版本 */
+  app.post('/api/update/check', async (_req, reply) => {
+    try {
+      const result = await checkForUpdates();
+      return result;
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : '检查更新失败，请稍后重试',
+      });
+    }
+  });
+
+  /** 开始在后台下载新版安装包 */
+  app.post<{
+    Body: {
+      version: string;
+      assetName: string;
+      downloadUrl: string;
+      expectedSize?: number | null;
+    };
+  }>('/api/update/download', async (req, reply) => {
+    const { version, assetName, downloadUrl, expectedSize } = req.body || {};
+    if (!version || !assetName || !downloadUrl) {
+      return reply.code(400).send({ error: '缺少下载参数' });
+    }
+    const state = startUpdateDownload({ version, assetName, downloadUrl, expectedSize });
+    return { ok: true, download: state };
+  });
+
+  /** 执行已下载的更新安装包（安装版自动退出并静默覆盖重启） */
+  app.post('/api/update/install', async (_req, reply) => {
+    try {
+      const result = await applyDownloadedUpdate(onShutdown);
+      return result;
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : '启动安装失败',
+      });
+    }
   });
 }

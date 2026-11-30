@@ -6,6 +6,10 @@ import type {
   NetworkStatus,
   ProxyConfig,
   SiteMeta,
+  UpdateCheckResult,
+  UpdateDownloadState,
+  UpdateInfoResponse,
+  UpdateSettings,
 } from './types';
 
 async function parseJson<T>(res: Response): Promise<T> {
@@ -95,4 +99,47 @@ export function getExportHtmlUrl(taskId: string): string {
 
 export async function shutdownBackendServer(): Promise<{ ok: boolean; isDesktop: boolean }> {
   return parseJson(await fetch('/api/server/shutdown', { method: 'POST' }));
+}
+
+export async function fetchUpdateInfo(): Promise<UpdateInfoResponse> {
+  return parseJson(await fetch('/api/update/info'));
+}
+
+export async function saveUpdateSettingsApi(
+  patch: Partial<UpdateSettings>,
+): Promise<{ ok: boolean; settings: UpdateSettings }> {
+  return parseJson(
+    await fetch('/api/update/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  );
+}
+
+export async function checkForUpdatesApi(): Promise<UpdateCheckResult> {
+  return parseJson(await fetch('/api/update/check', { method: 'POST' }));
+}
+
+export async function startUpdateDownloadApi(payload: {
+  version: string;
+  assetName: string;
+  downloadUrl: string;
+  expectedSize?: number | null;
+}): Promise<{ ok: boolean; download: UpdateDownloadState }> {
+  return parseJson(
+    await fetch('/api/update/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  );
+}
+
+export async function installUpdateApi(): Promise<{
+  ok: boolean;
+  mode: string;
+  message: string;
+}> {
+  return parseJson(await fetch('/api/update/install', { method: 'POST' }));
 }
