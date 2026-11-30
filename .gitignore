@@ -8,3 +8,20 @@ electron/app-server/
 .env
 *.log
 .DS_Store
+
+# Installed Electron app binaries (if user installed into workspace root)
+IP Detect.exe
+Uninstall IP Detect.exe
+LICENSE.electron.txt
+LICENSES.chromium.html
+chrome_100_percent.pak
+chrome_200_percent.pak
+resources.pak
+*.dll
+icudtl.dat
+snapshot_blob.bin
+v8_context_snapshot.bin
+vk_swiftshader_icd.json
+uninstallerIcon.ico
+locales/
+resources/

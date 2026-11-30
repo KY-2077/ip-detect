@@ -35,42 +35,45 @@ export const COMMON_CLEANUP_CSS = `
   }
 `;
 
-/** 通用人机验证 / Cloudflare 盾检测（同时扫描所有子 iframe 与页面正文） */
+/** 通用人机验证 / Cloudflare 盾检测（区分全屏/可见拦截与后台备用验证脚本，避免误杀已正常加载的页面） */
 export async function detectCommonChallenge(page: Page): Promise<boolean> {
   try {
-    // 1. 直接检查 Playwright 所有 frame（包含 Shadow DOM / 嵌套 iframe 内的 Turnstile）
-    const hasChallengeFrame = page.frames().some((frame) => {
-      const url = frame.url().toLowerCase();
-      return (
-        url.includes('challenges.cloudflare.com') ||
-        url.includes('turnstile') ||
-        url.includes('hcaptcha.com') ||
-        url.includes('recaptcha')
-      );
-    });
-    if (hasChallengeFrame) return true;
-
-    // 2. 扫描标题、DOM 标记与页面正文（放宽至前 8000 字符，避免漏掉页面中下部的验证提示）
     const info = await page.evaluate(() => {
       const title = (document.title || '').toLowerCase();
-      const bodyText = (document.body?.innerText || '').slice(0, 8000).toLowerCase();
-      const hasTurnstile = Boolean(
-        document.querySelector(
+      const rawText = document.body?.innerText || '';
+      const bodyLen = rawText.trim().length;
+      const bodyText = rawText.slice(0, 5000).toLowerCase();
+
+      // 仅检查真正可见（宽高 > 20px 且未隐藏）的验证组件
+      const widgetEls = Array.from(
+        document.querySelectorAll(
           'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], #challenge-running, #cf-challenge-running, .cf-turnstile',
         ),
       );
-      return { title, bodyText, hasTurnstile };
+      const hasVisibleWidget = widgetEls.some((el) => {
+        const style = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return (
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          rect.width > 20 &&
+          rect.height > 20
+        );
+      });
+
+      return { title, bodyLen, bodyText, hasVisibleWidget };
     });
 
-    if (info.hasTurnstile) return true;
-    const challengeKeywords = [
-      'just a moment',
+    const titleKeywords = ['just a moment', 'attention required', 'verify you are human', '正在进行安全验证'];
+    if (titleKeywords.some((kw) => info.title.includes(kw))) {
+      return true;
+    }
+
+    const strictBlockingKeywords = [
       'verify you are human',
       "confirm you're human",
-      'attention required',
       'checking your browser',
       'enable javascript and cookies to continue',
-      'captcha',
       '正在进行安全验证',
       '请验证您是真人',
       '安全验证暂未完成',
@@ -78,9 +81,16 @@ export async function detectCommonChallenge(page: Page): Promise<boolean> {
       '防护恶意自动程序',
       'cloudflare 提供的性能和安全服务',
     ];
-    return challengeKeywords.some(
-      (kw) => info.title.includes(kw) || info.bodyText.includes(kw),
-    );
+    if (strictBlockingKeywords.some((kw) => info.bodyText.includes(kw))) {
+      return true;
+    }
+
+    // 仅当页面正文内容较少（说明主体未加载出来）且存在可见验证框时，才判定为被拦截
+    if (info.hasVisibleWidget && info.bodyLen < 1000) {
+      return true;
+    }
+
+    return false;
   } catch {
     return false;
   }
