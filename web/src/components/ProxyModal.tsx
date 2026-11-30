@@ -1,5 +1,5 @@
 import { CheckCircle2, Globe, Loader2, ShieldAlert, X } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { testProxyConnection } from '../api';
 import type { IpProfile, ProxyConfig } from '../types';
 
@@ -19,6 +19,15 @@ export function ProxyModal({ open, value, onChange, onClose }: ProxyModalProps) 
     profile?: IpProfile;
     latencyMs?: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -49,8 +58,14 @@ export function ProxyModal({ open, value, onChange, onClose }: ProxyModalProps) 
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl"
+      >
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <div className="flex items-center gap-2.5">
             <Globe className="h-4.5 w-4.5 text-blue-600" />

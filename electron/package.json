@@ -1,6 +1,6 @@
 {
   "name": "ip-detect-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "IP Detect — 多源 IP 纯净度检测与可视化聚合工具",
   "author": "IP Detect",
   "main": "main.cjs",

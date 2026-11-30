@@ -17,7 +17,10 @@ import {
 } from '../storage/historyStore.js';
 import type { DetectMode, EngineSettings, ProxyConfig } from '../types.js';
 
-export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
+export async function registerApiRoutes(
+  app: FastifyInstance,
+  onShutdown?: () => Promise<void> | void,
+): Promise<void> {
   /** 获取全部 14 个站点元数据 */
   app.get('/api/sites', async () => {
     return { sites: getAllSitesMeta() };
@@ -216,5 +219,16 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
   app.delete<{ Params: { taskId: string } }>('/api/history/:taskId', async (req) => {
     await deleteTaskFromHistory(req.params.taskId);
     return { ok: true };
+  });
+
+  /** 手动关闭本地 Web 后台服务（释放所有采集浏览器进程与端口） */
+  app.post('/api/server/shutdown', async () => {
+    const isDesktop = Boolean(process.versions.electron);
+    if (!isDesktop && onShutdown) {
+      setTimeout(() => {
+        void Promise.resolve(onShutdown()).finally(() => process.exit(0));
+      }, 150);
+    }
+    return { ok: true, isDesktop };
   });
 }

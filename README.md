@@ -50,6 +50,7 @@ npm install
 npm run dev
 
 # 3. 生产模式构建并启动本地 Web 版 (http://127.0.0.1:3876)
+#    关闭网页后可在界面右上角「⋯ → 停止后台服务」或双击根目录 stop.bat 彻底退出
 npm run build
 npm start
 

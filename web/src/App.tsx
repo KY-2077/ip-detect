@@ -11,6 +11,7 @@ import {
   LocateFixed,
   MoreHorizontal,
   Play,
+  Power,
   RefreshCw,
   RotateCcw,
   Search,
@@ -30,6 +31,7 @@ import {
   getExportHtmlUrl,
   resetBrowserState,
   retrySite,
+  shutdownBackendServer,
   triggerManualVerify,
 } from './api';
 import { ImageLightbox } from './components/ImageLightbox';
@@ -93,6 +95,7 @@ export function App() {
   const [refreshingNet, setRefreshingNet] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [resettingBrowser, setResettingBrowser] = useState(false);
+  const [serverStopped, setServerStopped] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
@@ -330,6 +333,25 @@ export function App() {
     }
   };
 
+  const handleShutdownServer = async () => {
+    setMoreMenuOpen(false);
+    try {
+      const res = await shutdownBackendServer();
+      if (res.isDesktop) {
+        setInfoBanner('当前为桌面端模式，直接点击右上角「×」关闭窗口即可彻底退出');
+      } else {
+        setServerStopped(true);
+        // --app 独立窗口可直接关闭；若普通浏览器标签页拦截 close()，则保留已停止提示页
+        setTimeout(() => {
+          window.close();
+        }, 120);
+      }
+    } catch {
+      setServerStopped(true);
+      window.close();
+    }
+  };
+
   /** 点击汇总表某一行，平滑滚动定位到对应网页截图并闪烁高亮 */
   const handleJumpToCard = (siteId: string) => {
     setViewMode('grid');
@@ -353,6 +375,22 @@ export function App() {
   const doneCount = activeTask?.results.filter((r) => r.status === 'done').length ?? 0;
   const challengeCount = activeTask?.results.filter((r) => r.status === 'challenge').length ?? 0;
   const errorCount = activeTask?.results.filter((r) => r.status === 'error').length ?? 0;
+
+  if (serverStopped) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-6 text-slate-900">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <Power className="h-6 w-6" />
+          </div>
+          <h2 className="mt-4 text-lg font-bold text-slate-900">后台服务已安全停止</h2>
+          <p className="mt-2 text-xs leading-relaxed text-slate-500">
+            本地服务与所有采集浏览器进程已彻底关闭并释放资源。如浏览器未自动关闭标签页，直接点击右上角「×」关闭即可。
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
@@ -427,6 +465,15 @@ export function App() {
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     清空本地截图缓存
+                  </button>
+                  <div className="my-1 h-px bg-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => void handleShutdownServer()}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-rose-50 hover:text-rose-700"
+                  >
+                    <Power className="h-3.5 w-3.5 text-rose-500" />
+                    停止后台服务
                   </button>
                 </div>
               )}

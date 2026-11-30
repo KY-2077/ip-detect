@@ -92,3 +92,7 @@ export async function resetBrowserState(): Promise<void> {
 export function getExportHtmlUrl(taskId: string): string {
   return `/api/tasks/${encodeURIComponent(taskId)}/export/html`;
 }
+
+export async function shutdownBackendServer(): Promise<{ ok: boolean; isDesktop: boolean }> {
+  return parseJson(await fetch('/api/server/shutdown', { method: 'POST' }));
+}

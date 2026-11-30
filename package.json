@@ -1,6 +1,6 @@
 {
   "name": "ip-detect",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "private": true,
   "description": "多源 IP 检测与可视化截图聚合工具",
   "workspaces": [

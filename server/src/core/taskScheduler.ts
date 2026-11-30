@@ -270,22 +270,6 @@ async function runSingleSite(
       });
     }
 
-    // 若为人工验证模式，将可见浏览器窗口置顶，并监听窗口关闭或验证通过
-    if (isManualVerification) {
-      await page.bringToFront().catch(() => {});
-      for (let i = 0; i < 45; i++) {
-        if (page.isClosed()) {
-          throw new Error('验证窗口已提前关闭，请重试并在验证通过后再等待自动截图');
-        }
-        const stillBlocked = await detectCommonChallenge(page);
-        if (!stillBlocked) {
-          await page.waitForTimeout(1500);
-          break;
-        }
-        await page.waitForTimeout(1000);
-      }
-    }
-
     if (adapter.performSearch) {
       updateSite({ stageText: '正在输入 IP 并查询...' });
       await adapter.performSearch(page, task.targetIp, task.mode);
@@ -293,6 +277,28 @@ async function runSingleSite(
 
     updateSite({ stageText: '等待结果渲染...' });
     await adapter.waitForReady(page);
+
+    // 若为人工验证模式：先等待页面与验证框完整加载，再置顶窗口并持续等待用户完成验证（连续两次确认无拦截才放行）
+    if (isManualVerification) {
+      await page.bringToFront().catch(() => {});
+      let clearStreak = 0;
+      for (let i = 0; i < 60; i++) {
+        if (page.isClosed()) {
+          throw new Error('验证窗口已提前关闭，请重试并在验证通过后再等待自动截图');
+        }
+        const stillBlocked = await detectCommonChallenge(page);
+        if (!stillBlocked) {
+          clearStreak++;
+          if (clearStreak >= 2) {
+            await page.waitForTimeout(1000);
+            break;
+          }
+        } else {
+          clearStreak = 0;
+        }
+        await page.waitForTimeout(1000);
+      }
+    }
 
     // 检测是否触发 Cloudflare / 人机验证
     const isChallenge = await detectCommonChallenge(page);

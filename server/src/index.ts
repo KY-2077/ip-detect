@@ -27,7 +27,7 @@ export async function startServer(customPort?: number): Promise<{ port: number; 
     decorateReply: false,
   });
 
-  await registerApiRoutes(app);
+  await registerApiRoutes(app, stopServer);
 
   if (fs.existsSync(appConfig.webDistDir)) {
     await app.register(fastifyStatic, {
