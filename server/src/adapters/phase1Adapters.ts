@@ -161,7 +161,15 @@ export const ping0Adapter: SiteAdapter = {
     ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/ip',
   waitForReady: async (page: Page) => {
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(3500);
+    await page.waitForSelector('.content, table, #main', { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(2000);
+    // ping0.cc 偶发返回 39 字节空白拦截页：检测到空白时自动刷新重试一次
+    const textLen = await page.evaluate(() => (document.body?.innerText || '').trim().length).catch(() => 0);
+    if (textLen < 40) {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+      await page.waitForSelector('.content, table, #main', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+    }
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['.content', 'main', '.container', 'table'],

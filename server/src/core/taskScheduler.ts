@@ -312,6 +312,38 @@ async function runSingleSite(
       return;
     }
 
+    // 通用空白页兜底校验：防止站点偶发返回空白 HTML 却误判为「成功」
+    const pageMetrics = await page
+      .evaluate(() => ({
+        textLen: (document.body?.innerText || '').trim().length,
+        htmlLen: document.documentElement?.outerHTML.length || 0,
+      }))
+      .catch(() => ({ textLen: 100, htmlLen: 1000 }));
+    if (pageMetrics.textLen < 15 && pageMetrics.htmlLen < 500) {
+      updateSite({ stageText: '页面返回空白，正在自动重试...' });
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+      await adapter.waitForReady(page);
+      const retryChallenge = await detectCommonChallenge(page);
+      if (retryChallenge) {
+        updateSite({
+          status: 'challenge',
+          stageText: '触发人机验证',
+          durationMs: Date.now() - startedAt,
+          errorMessage: '目标站点触发了安全校验/人机验证，请点击「人工验证」按钮在弹出窗口中手动通过后自动截图。',
+        });
+        return;
+      }
+      const retryMetrics = await page
+        .evaluate(() => ({
+          textLen: (document.body?.innerText || '').trim().length,
+          htmlLen: document.documentElement?.outerHTML.length || 0,
+        }))
+        .catch(() => ({ textLen: 0, htmlLen: 0 }));
+      if (retryMetrics.textLen < 15 && retryMetrics.htmlLen < 500) {
+        throw new Error('目标站点返回空白页面（可能临时限流或反爬拦截），请点击重试');
+      }
+    }
+
     // 注入去广告 / 隐藏 Cookie 横幅 CSS
     if (adapter.cleanupCss) {
       await page.addStyleTag({ content: adapter.cleanupCss }).catch(() => {});
