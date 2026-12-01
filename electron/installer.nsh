@@ -1,3 +1,11 @@
+; 自动更新静默安装时，从环境变量无损读取原安装目录（避免 /D= 参数在空格处被截断）
+!macro customInit
+  ReadEnvStr $0 "IP_DETECT_UPDATE_DIR"
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+  ${EndIf}
+!macroend
+
 ; 自定义覆盖安装/卸载前进程检测：避免旧版退出清理延迟或子进程占用导致误报「无法关闭」
 !macro customCheckAppRunning
   ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0

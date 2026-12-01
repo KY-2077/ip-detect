@@ -640,7 +640,8 @@ export async function applyDownloadedUpdate(onShutdown?: () => Promise<void> | v
     '@echo off',
     'chcp 65001 >nul',
     'ping 127.0.0.1 -n 3 >nul',
-    `"${installerPath}" /S /D=${installDir}`,
+    `set "IP_DETECT_UPDATE_DIR=${installDir}"`,
+    `"${installerPath}" /S`,
     `start "" "${execPath}"`,
     'del "%~f0"',
   ].join('\r\n');
