@@ -1,6 +1,6 @@
-import type { Page } from 'playwright';
+import type { Page } from 'playwright-core';
 import type { SiteSummary } from '../types.js';
-import { COMMON_CLEANUP_CSS, type SiteAdapter } from './base.js';
+import { COMMON_CLEANUP_CSS, waitForContentReady, type SiteAdapter } from './base.js';
 
 /** 1. ip.net.coffee（本机模式进入 Claude AI IP 检测页；指定 IP 模式进入 /ip/ 评分页并自动输入查询） */
 export const ipNetCoffeeAdapter: SiteAdapter = {
@@ -41,18 +41,17 @@ export const ipNetCoffeeAdapter: SiteAdapter = {
   },
   waitForReady: async (page: Page) => {
     await page.waitForLoadState('domcontentloaded');
-    // 若在 Claude 检测页，等待 CLAUDE AI出口IP 渲染出具体 IP 地址后再截图
     if (page.url().includes('/claude')) {
       await page
         .waitForFunction(
           () => /CLAUDE AI出口IP\s*(?:\d{1,3}\.){3}\d{1,3}/i.test(document.body?.innerText || ''),
           undefined,
-          { timeout: 9000 },
+          { timeout: 8000 },
         )
         .catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(900);
     } else {
-      await page.waitForTimeout(3500);
+      await waitForContentReady(page, { selector: 'main, #app, .container', minTextLen: 120, settleMs: 900 });
     }
   },
   cleanupCss: COMMON_CLEANUP_CSS,
@@ -104,9 +103,12 @@ export const ipinfoAdapter: SiteAdapter = {
   buildUrl: (_mode, ip) =>
     ip ? `https://ipinfo.io/${encodeURIComponent(ip)}` : 'https://ipinfo.io/',
   waitForReady: async (page: Page) => {
-    await page.waitForLoadState('domcontentloaded');
-    await page.waitForSelector('main', { timeout: 10000 }).catch(() => {});
-    await page.waitForTimeout(2500);
+    await waitForContentReady(page, {
+      selector: '#block-summary, main',
+      minTextLen: 160,
+      timeoutMs: 8000,
+      settleMs: 800,
+    });
   },
   cleanupCss: `${COMMON_CLEANUP_CSS}
     header, nav { position: static !important; }
@@ -114,22 +116,25 @@ export const ipinfoAdapter: SiteAdapter = {
   clipSelectors: ['main', '#block-summary', 'section'],
   extractSummary: async (page: Page): Promise<SiteSummary | null> => {
     try {
-      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3500));
       const tags: string[] = [];
-      let riskLevel: SiteSummary['riskLevel'] = 'low';
-      if (/\bVPN Detected\b|\bProxy Detected\b/i.test(text)) {
+      let riskLevel: SiteSummary['riskLevel'] = 'unknown';
+      if (/\bVPN Detected\b|\bProxy Detected\b|\bTor Detected\b/i.test(text)) {
         tags.push('代理/VPN 标记');
         riskLevel = 'high';
       } else if (/\bVPN Not Detected\b/i.test(text)) {
         tags.push('无 VPN 标记');
+        riskLevel = 'low';
       }
       // 精准读取 AS Type 字段，避免正文里其他地方的 hosting 词误判
       const asTypeMatch = text.match(/AS Type\s+([^\n]+)/i);
       if (asTypeMatch?.[1]) {
         const asType = asTypeMatch[1].trim();
         tags.push(`AS: ${asType}`);
-        if (/hosting|datacenter|cloud/i.test(asType) && riskLevel === 'low') {
+        if (/hosting|datacenter|cloud/i.test(asType) && riskLevel !== 'high') {
           riskLevel = 'medium';
+        } else if (/isp|education|business/i.test(asType) && riskLevel === 'unknown') {
+          riskLevel = 'low';
         }
       }
       const asnMatch = text.match(/\bAS\d+\b/);
@@ -160,24 +165,35 @@ export const ping0Adapter: SiteAdapter = {
   buildUrl: (_mode, ip) =>
     ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/ip',
   waitForReady: async (page: Page) => {
-    await page.waitForLoadState('domcontentloaded');
-    await page.waitForSelector('.content, table, #main', { timeout: 8000 }).catch(() => {});
-    await page.waitForTimeout(2000);
+    await waitForContentReady(page, {
+      selector: '.content, table, #main',
+      minTextLen: 100,
+      timeoutMs: 7500,
+      settleMs: 850,
+    });
     // ping0.cc 偶发返回 39 字节空白拦截页：检测到空白时自动刷新重试一次
     const textLen = await page.evaluate(() => (document.body?.innerText || '').trim().length).catch(() => 0);
     if (textLen < 40) {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-      await page.waitForSelector('.content, table, #main', { timeout: 8000 }).catch(() => {});
-      await page.waitForTimeout(2500);
+      await waitForContentReady(page, {
+        selector: '.content, table, #main',
+        minTextLen: 100,
+        timeoutMs: 7500,
+        settleMs: 1000,
+      });
     }
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['.content', 'main', '.container', 'table'],
   extractSummary: async (page: Page): Promise<SiteSummary | null> => {
     try {
-      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3000));
-      const scoreMatch = text.match(/(\d{1,3})\s*%/);
-      const score = scoreMatch ? Number(scoreMatch[1]) : null;
+      const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 4500));
+      // 优先锚定「风控值 / 风险」字段后的百分比，避免误抓顶部赞助商广告中的 100% 字样
+      const targetedMatch =
+        text.match(/(?:风控值|风险值|风险程度|风控)[\s\S]{0,40}?(\d{1,3})\s*%/i) ||
+        text.replace(/^[\s\S]*?查询结果/i, '').match(/(\d{1,3})\s*%/);
+      const rawScore = targetedMatch ? Number(targetedMatch[1]) : null;
+      const score = rawScore !== null && rawScore <= 100 ? rawScore : null;
       let riskLevel: SiteSummary['riskLevel'] = 'unknown';
       if (score !== null) {
         riskLevel = score <= 25 ? 'low' : score <= 60 ? 'medium' : 'high';
@@ -187,9 +203,11 @@ export const ping0Adapter: SiteAdapter = {
       else if (text.includes('广播 IP') || text.includes('广播IP')) tags.push('广播 IP');
       if (text.includes('家庭宽带') || text.includes('住宅')) tags.push('住宅/家宽');
       else if (text.includes('机房') || text.includes('IDC')) tags.push('机房 IDC');
+      const asnMatch = text.match(/\bAS\d+\b/);
       return {
         riskLevel,
         scoreText: score !== null ? `风险值 ${score}%` : undefined,
+        isp: asnMatch?.[0],
         tags: tags.slice(0, 3),
       };
     } catch {
@@ -214,9 +232,12 @@ export const scamalyticsAdapter: SiteAdapter = {
   buildUrl: (_mode, ip) =>
     ip ? `https://scamalytics.com/ip/${encodeURIComponent(ip)}` : 'https://scamalytics.com/ip',
   waitForReady: async (page: Page) => {
-    await page.waitForLoadState('domcontentloaded');
-    await page.waitForSelector('.score, .panel_title, table', { timeout: 10000 }).catch(() => {});
-    await page.waitForTimeout(1500);
+    await waitForContentReady(page, {
+      selector: '.score, .panel_title, table',
+      minTextLen: 150,
+      timeoutMs: 8000,
+      settleMs: 700,
+    });
   },
   cleanupCss: `${COMMON_CLEANUP_CSS}
     .ad, [class*="advert" i]:not(html):not(body) { display: none !important; }
@@ -261,38 +282,49 @@ export const ippureAdapter: SiteAdapter = {
     defaultEnabled: true,
   },
   buildUrl: () => 'https://ippure.com/',
-  performSearch: async (page: Page, ip: string) => {
-    if (!ip) return;
-    // 先等待页面初始自动回填本机 IP 完成，避免刚填完被前端覆盖
-    await page.waitForTimeout(2200);
+  performSearch: async (page: Page, ip: string, mode) => {
+    // 仅在「指定 IP 模式」下才执行输入框填表查询；本机出口模式直接保持页面原生实时连接检测
+    if (mode !== 'custom' || !ip) return;
+    await page
+      .waitForSelector('input[type="text"], input[type="search"], input[placeholder*="IP" i], input', {
+        timeout: 5000,
+      })
+      .catch(() => {});
+    await page.waitForTimeout(800);
     const input = page
       .locator('input[type="text"], input[type="search"], input[placeholder*="IP" i], input')
       .first();
-    if (await input.isVisible({ timeout: 5000 }).catch(() => false)) {
+    if (await input.isVisible({ timeout: 3500 }).catch(() => false)) {
       await input.click();
       await input.fill(ip);
       const searchBtn = page
         .locator('button:has-text("Search"), button:has-text("查询"), button[type="submit"]')
         .first();
-      if (await searchBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+      if (await searchBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
         await searchBtn.click();
       } else {
         await input.press('Enter');
       }
-      // 等待页面结果区域刷新为目标 IP
       await page
         .waitForFunction(
           (target) => (document.body?.innerText || '').includes(target),
           ip,
-          { timeout: 10000 },
+          { timeout: 9000 },
         )
         .catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(1000);
     }
   },
   waitForReady: async (page: Page) => {
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(2000);
+    await page
+      .waitForFunction(
+        () => /IPPure系数|ASN|归属|Residential|Hosting/i.test(document.body?.innerText || ''),
+        undefined,
+        { timeout: 7500 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(900);
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['main', '#app', '.container'],
@@ -333,8 +365,12 @@ export const ipSbAdapter: SiteAdapter = {
   buildUrl: (_mode, ip) =>
     ip ? `https://ip.sb/ip/${encodeURIComponent(ip)}` : 'https://ip.sb/',
   waitForReady: async (page: Page) => {
-    await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(2500);
+    await waitForContentReady(page, {
+      selector: 'table, main, .container',
+      minTextLen: 60,
+      timeoutMs: 6500,
+      settleMs: 650,
+    });
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['main', '.container', 'table'],
@@ -344,7 +380,7 @@ export const ipSbAdapter: SiteAdapter = {
       const asnMatch = text.match(/\bAS\d+\b/);
       const orgMatch = text.match(/(?:ISP|组织|Organization)\s+([^\n]+)/i);
       return {
-        riskLevel: 'low',
+        riskLevel: 'unknown',
         isp: asnMatch?.[0],
         tags: orgMatch?.[1] ? [orgMatch[1].trim().slice(0, 26)] : ['GeoIP / ASN'],
       };

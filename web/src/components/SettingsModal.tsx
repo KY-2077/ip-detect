@@ -20,6 +20,12 @@ export function SettingsModal({
   const [draft, setDraft] = useState<EngineSettings>(value);
 
   useEffect(() => {
+    if (open) {
+      setDraft(value);
+    }
+  }, [open, value]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();

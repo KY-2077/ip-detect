@@ -3,8 +3,32 @@ import path from 'node:path';
 import { appConfig, capturesDir, historyFilePath } from '../config.js';
 import type { DetectTask } from '../types.js';
 
-/** 仅保留最新 1 次检测结果与截图，旧数据自动轮转清理 */
-const MAX_KEPT_TASKS = 1;
+/** 保留最近 5 次检测结果与截图，既支持切换节点前后对比，又自动轮转清理防止堆积磁盘 */
+const MAX_KEPT_TASKS = 5;
+
+/** 串行写入队列，防止多并发采集 Worker 同时写 history.json 引发竞争或文件损坏 */
+let writeChain: Promise<void> = Promise.resolve();
+
+function enqueueHistoryWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writeChain.then(fn, fn);
+  writeChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function atomicWriteHistory(data: DetectTask[]): Promise<void> {
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${historyFilePath}.tmp`;
+  await fs.writeFile(tmpPath, payload, 'utf-8');
+  try {
+    await fs.rename(tmpPath, historyFilePath);
+  } catch {
+    await fs.copyFile(tmpPath, historyFilePath);
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
 
 /** 确保数据目录存在 */
 export async function ensureDataDirs(): Promise<void> {
@@ -43,24 +67,34 @@ export async function pruneOldCaptures(keepIds: Set<string>): Promise<void> {
 
 /** 保存最新任务，并自动轮转删除硬盘上的旧记录与旧截图目录 */
 export async function saveTaskToHistory(task: DetectTask): Promise<void> {
-  await ensureDataDirs();
-  const list = await loadHistory();
-  const next = [task, ...list.filter((item) => item.id !== task.id)].slice(0, MAX_KEPT_TASKS);
-  await fs.writeFile(historyFilePath, JSON.stringify(next, null, 2), 'utf-8');
-  await pruneOldCaptures(new Set(next.map((item) => item.id)));
+  return enqueueHistoryWrite(async () => {
+    await ensureDataDirs();
+    const list = await loadHistory();
+    const snapshot: DetectTask = JSON.parse(JSON.stringify(task));
+    const next = [snapshot, ...list.filter((item) => item.id !== snapshot.id)].slice(
+      0,
+      MAX_KEPT_TASKS,
+    );
+    await atomicWriteHistory(next);
+    await pruneOldCaptures(new Set(next.map((item) => item.id)));
+  });
 }
 
 /** 删除指定任务及对应截图目录 */
 export async function deleteTaskFromHistory(taskId: string): Promise<void> {
-  const list = await loadHistory();
-  const next = list.filter((item) => item.id !== taskId);
-  await fs.writeFile(historyFilePath, JSON.stringify(next, null, 2), 'utf-8');
-  await pruneOldCaptures(new Set(next.map((item) => item.id)));
+  return enqueueHistoryWrite(async () => {
+    const list = await loadHistory();
+    const next = list.filter((item) => item.id !== taskId);
+    await atomicWriteHistory(next);
+    await pruneOldCaptures(new Set(next.map((item) => item.id)));
+  });
 }
 
 /** 一键清空全部本地缓存记录与截图文件 */
 export async function clearAllHistory(): Promise<void> {
-  await ensureDataDirs();
-  await fs.writeFile(historyFilePath, '[]', 'utf-8');
-  await pruneOldCaptures(new Set());
+  return enqueueHistoryWrite(async () => {
+    await ensureDataDirs();
+    await atomicWriteHistory([]);
+    await pruneOldCaptures(new Set());
+  });
 }

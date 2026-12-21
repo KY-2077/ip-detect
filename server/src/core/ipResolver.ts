@@ -1,16 +1,11 @@
+import { isIP } from 'node:net';
 import type { BrowserPreference, ExitIpStrategy, IpProfile, ProxyConfig } from '../types.js';
 import { createBrowserSession } from './browserManager.js';
 import { resolveProxy } from './proxyManager.js';
 
-/** 校验合法的 IPv4 或 IPv6 字符串 */
+/** 使用 Node.js 标准 RFC 解析器精确校验合法的 IPv4 或 IPv6 地址（含各类压缩格式） */
 export function isValidIp(value: string): boolean {
-  const trimmed = value.trim();
-  const ipv4Regex =
-    /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-  if (ipv4Regex.test(trimmed)) return true;
-
-  const ipv6Regex = /^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$/;
-  return trimmed.includes(':') && ipv6Regex.test(trimmed);
+  return isIP(value.trim()) !== 0;
 }
 
 /**
@@ -66,7 +61,7 @@ export async function resolveIpProfile(options: {
 
   // 分流识别模式：优先探测 AI/Claude 分流出口
   if (options.exitIpStrategy === 'claude_exit') {
-    const claudeExitIp = await detectClaudeExitIp(options.browser);
+    const claudeExitIp = await detectClaudeExitIp(options.browser, options.proxy);
     if (claudeExitIp) {
       const profile = await fetchProfileDirectly(claudeExitIp);
       return {
@@ -152,9 +147,13 @@ async function fetchIpFromText(url: string): Promise<string> {
   throw new Error('no ip');
 }
 
-async function detectClaudeExitIp(browserPref: BrowserPreference = 'auto'): Promise<string | null> {
-  const resolvedProxy = await resolveProxy({ mode: 'system' });
-  const session = await createBrowserSession(resolvedProxy, true, true, browserPref);
+async function detectClaudeExitIp(
+  browserPref: BrowserPreference = 'auto',
+  proxy?: ProxyConfig,
+): Promise<string | null> {
+  const resolvedProxy = await resolveProxy(proxy || { mode: 'system' });
+  const usePersistent = proxy?.mode !== 'custom';
+  const session = await createBrowserSession(resolvedProxy, true, usePersistent, browserPref);
   try {
     const page = await session.context.newPage();
     await page.goto('https://ip.net.coffee/claude/', {

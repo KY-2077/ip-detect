@@ -15,7 +15,9 @@ import {
   startUpdateDownload,
 } from '../core/updater.js';
 import {
+  cancelDetectTask,
   getTaskById,
+  retryFailedSitesInTask,
   retrySiteInTask,
   startDetectTask,
   subscribeTask,
@@ -37,10 +39,11 @@ export async function registerApiRoutes(
   });
 
   /** 探测当前系统网络代理与可用浏览器引擎 */
-  app.get('/api/network-status', async () => {
+  app.get<{ Querystring: { refresh?: string } }>('/api/network-status', async (req) => {
+    const force = req.query?.refresh === '1';
     const [systemProxy, availableBrowsers] = await Promise.all([
-      detectWindowsSystemProxy(),
-      Promise.resolve(detectAvailableBrowsers()),
+      detectWindowsSystemProxy(force),
+      Promise.resolve(detectAvailableBrowsers(force)),
     ]);
     return {
       systemProxy,
@@ -49,7 +52,7 @@ export async function registerApiRoutes(
     };
   });
 
-  /** 快速获取本机当前出口 IP（不走自定义代理） */
+  /** 快速获取当前出口 IP（支持传入当前代理与分流识别策略） */
   app.get('/api/my-ip', async (_req, reply) => {
     try {
       const result = await resolveIpProfile({});
@@ -60,6 +63,24 @@ export async function registerApiRoutes(
       });
     }
   });
+
+  app.post<{ Body: { proxy?: ProxyConfig; settings?: EngineSettings } }>(
+    '/api/my-ip',
+    async (req, reply) => {
+      try {
+        const result = await resolveIpProfile({
+          proxy: req.body?.proxy,
+          exitIpStrategy: req.body?.settings?.exitIpStrategy,
+          browser: req.body?.settings?.browser,
+        });
+        return result;
+      } catch (err) {
+        return reply.code(500).send({
+          error: err instanceof Error ? err.message : '获取当前出口 IP 失败',
+        });
+      }
+    },
+  );
 
   /** 测试自定义代理连通性并返回代理出口 IP 与延迟 */
   app.post<{ Body: { proxy?: ProxyConfig } }>('/api/proxy/test', async (req, reply) => {
@@ -156,37 +177,70 @@ export async function registerApiRoutes(
     return reply;
   });
 
-  /** 单个站点重试（headless） */
-  app.post<{ Params: { taskId: string; siteId: string } }>(
-    '/api/tasks/:taskId/sites/:siteId/retry',
-    async (req, reply) => {
-      try {
-        await retrySiteInTask(req.params.taskId, req.params.siteId, true);
-        const task = await getTaskById(req.params.taskId);
-        return { task };
-      } catch (err) {
-        return reply.code(500).send({
-          error: err instanceof Error ? err.message : '重试失败',
-        });
-      }
-    },
-  );
+  /** 手动中止正在运行的检测任务 */
+  app.post<{ Params: { taskId: string } }>('/api/tasks/:taskId/cancel', async (req, reply) => {
+    const task = await cancelDetectTask(req.params.taskId);
+    if (!task) {
+      return reply.code(404).send({ error: '任务不存在' });
+    }
+    return { task };
+  });
+
+  /** 批量并发重试任务中所有失败或已停止的站点 */
+  app.post<{
+    Params: { taskId: string };
+    Body: { proxy?: ProxyConfig; settings?: EngineSettings };
+  }>('/api/tasks/:taskId/retry-failed', async (req, reply) => {
+    try {
+      const task = await retryFailedSitesInTask(req.params.taskId, {
+        proxy: req.body?.proxy,
+        settings: req.body?.settings,
+      });
+      return { task };
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : '批量重试失败',
+      });
+    }
+  });
+
+  /** 单个站点重试（headless，支持附带代理与引擎设置） */
+  app.post<{
+    Params: { taskId: string; siteId: string };
+    Body: { proxy?: ProxyConfig; settings?: EngineSettings };
+  }>('/api/tasks/:taskId/sites/:siteId/retry', async (req, reply) => {
+    try {
+      await retrySiteInTask(req.params.taskId, req.params.siteId, true, {
+        proxy: req.body?.proxy,
+        settings: req.body?.settings,
+      });
+      const task = await getTaskById(req.params.taskId);
+      return { task };
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : '重试失败',
+      });
+    }
+  });
 
   /** 单个站点弹出可见窗口进行人工验证并自动重截 */
-  app.post<{ Params: { taskId: string; siteId: string } }>(
-    '/api/tasks/:taskId/sites/:siteId/manual',
-    async (req, reply) => {
-      try {
-        await retrySiteInTask(req.params.taskId, req.params.siteId, false);
-        const task = await getTaskById(req.params.taskId);
-        return { task };
-      } catch (err) {
-        return reply.code(500).send({
-          error: err instanceof Error ? err.message : '人工验证流程失败',
-        });
-      }
-    },
-  );
+  app.post<{
+    Params: { taskId: string; siteId: string };
+    Body: { proxy?: ProxyConfig; settings?: EngineSettings };
+  }>('/api/tasks/:taskId/sites/:siteId/manual', async (req, reply) => {
+    try {
+      await retrySiteInTask(req.params.taskId, req.params.siteId, false, {
+        proxy: req.body?.proxy,
+        settings: req.body?.settings,
+      });
+      const task = await getTaskById(req.params.taskId);
+      return { task };
+    } catch (err) {
+      return reply.code(500).send({
+        error: err instanceof Error ? err.message : '人工验证流程失败',
+      });
+    }
+  });
 
   /** 一键导出单文件离线 HTML 报告 */
   app.get<{ Params: { taskId: string } }>(
@@ -287,8 +341,14 @@ export async function registerApiRoutes(
     if (!version || !assetName || !downloadUrl) {
       return reply.code(400).send({ error: '缺少下载参数' });
     }
-    const state = startUpdateDownload({ version, assetName, downloadUrl, expectedSize });
-    return { ok: true, download: state };
+    try {
+      const state = startUpdateDownload({ version, assetName, downloadUrl, expectedSize });
+      return { ok: true, download: state };
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : '启动更新下载失败',
+      });
+    }
   });
 
   /** 执行已下载的更新安装包（安装版自动退出并静默覆盖重启） */

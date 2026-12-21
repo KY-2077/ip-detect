@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { BrowserContext, Page } from 'playwright';
+import type { BrowserContext, Page } from 'playwright-core';
 import { detectCommonChallenge, type SiteAdapter } from '../adapters/base.js';
 import { getAdapterById } from '../adapters/index.js';
 import { appConfig, capturesDir } from '../config.js';
@@ -18,6 +18,9 @@ interface ActiveTaskState {
   proxyConfig?: ProxyConfig;
   settings?: EngineSettings;
   listeners: Set<TaskListener>;
+  cancelled: boolean;
+  abortSession?: () => Promise<void>;
+  runnerPromise?: Promise<void>;
 }
 
 const activeTasks = new Map<string, ActiveTaskState>();
@@ -55,6 +58,46 @@ export async function getTaskById(taskId: string): Promise<DetectTask | undefine
   return history.find((item) => item.id === taskId);
 }
 
+/** 是否有任何采集任务正在后台占用浏览器队列 */
+function hasRunningQueueExcluding(excludeTaskId?: string): boolean {
+  for (const [id, st] of activeTasks.entries()) {
+    if (id !== excludeTaskId && st.task.status === 'running' && !st.cancelled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 手动中止正在运行的检测任务，立即释放采集浏览器锁并保存已完成部分 */
+export async function cancelDetectTask(taskId: string): Promise<DetectTask | undefined> {
+  const state = activeTasks.get(taskId);
+  if (!state) {
+    return getTaskById(taskId);
+  }
+  if (state.task.status !== 'running' || state.cancelled) {
+    return state.task;
+  }
+
+  state.cancelled = true;
+  state.task.cancelled = true;
+  const now = new Date().toISOString();
+
+  for (const r of state.task.results) {
+    if (r.status === 'queued' || r.status === 'running' || r.status === 'capturing') {
+      r.status = 'skipped';
+      r.stageText = '已手动停止';
+      r.errorMessage = '检测任务已手动停止，可点击重试单独采集该站点。';
+      r.updatedAt = now;
+      emitTaskEvent(taskId, 'site_update', { taskId, result: r });
+    }
+  }
+
+  await state.abortSession?.().catch(() => {});
+  await state.runnerPromise?.catch(() => {});
+
+  return state.task;
+}
+
 /** 创建并异步启动多站点并发检测任务 */
 export async function startDetectTask(params: {
   mode: DetectMode;
@@ -71,6 +114,13 @@ export async function startDetectTask(params: {
 
   if (adapters.length === 0) {
     throw new Error('请至少选择一个已启用的检测站点');
+  }
+
+  // 若仍有旧任务在后台运行，先优雅中止并等待其释放浏览器会话锁，防止抢锁与互相覆盖
+  for (const [oldId, oldState] of Array.from(activeTasks.entries())) {
+    if (oldState.task.status === 'running') {
+      await cancelDetectTask(oldId);
+    }
   }
 
   // 解析目标 IP 与基础画像
@@ -111,48 +161,92 @@ export async function startDetectTask(params: {
     results: initialResults,
   };
 
-  // 仅在内存中保留当前最新任务，防止长时间运行积累内存引用
-  activeTasks.clear();
-  activeTasks.set(taskId, {
+  // 仅在内存中保留最近活跃任务状态，防止长期运行累积内存引用
+  for (const [id, st] of Array.from(activeTasks.entries())) {
+    if (st.task.status === 'completed' && st.listeners.size === 0) {
+      activeTasks.delete(id);
+    }
+  }
+
+  const state: ActiveTaskState = {
     task,
     proxyConfig: params.proxy,
     settings: params.settings,
     listeners: new Set(),
-  });
+    cancelled: false,
+  };
+  activeTasks.set(taskId, state);
 
   await saveTaskToHistory(task);
 
   // 后台异步执行采集，不阻塞 HTTP 响应
-  void executeTaskQueue(taskId, adapters);
+  state.runnerPromise = executeTaskQueue(taskId, adapters);
 
   return task;
 }
 
-/** 单站点重试 */
-export async function retrySiteInTask(taskId: string, siteId: string, headless = true): Promise<void> {
+/** 确保获取或恢复任务的内存状态，并注入前端最新传入的代理与引擎配置 */
+async function ensureTaskState(
+  taskId: string,
+  override?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<ActiveTaskState> {
+  let state = activeTasks.get(taskId);
+  if (!state) {
+    const historic = await getTaskById(taskId);
+    if (!historic) throw new Error('任务不存在或已被清理');
+    state = {
+      task: historic,
+      proxyConfig: override?.proxy,
+      settings: override?.settings,
+      listeners: new Set(),
+      cancelled: false,
+    };
+    activeTasks.set(taskId, state);
+  } else {
+    if (override?.proxy && !state.proxyConfig) {
+      state.proxyConfig = override.proxy;
+    }
+    if (override?.settings && !state.settings) {
+      state.settings = override.settings;
+    }
+  }
+  return state;
+}
+
+/** 单站点重试或弹出人工验证 */
+export async function retrySiteInTask(
+  taskId: string,
+  siteId: string,
+  headless = true,
+  override?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<void> {
   const adapter = getAdapterById(siteId);
   if (!adapter) {
     throw new Error(`未找到站点适配器: ${siteId}`);
   }
 
-  let state = activeTasks.get(taskId);
-  if (!state) {
-    const historic = await getTaskById(taskId);
-    if (!historic) throw new Error('任务不存在');
-    state = { task: historic, listeners: new Set() };
-    activeTasks.set(taskId, state);
+  const state = await ensureTaskState(taskId, override);
+  const effectiveProxy = override?.proxy ?? state.proxyConfig;
+  const effectiveSettings = override?.settings ?? state.settings;
+  const usePersistent = effectiveProxy?.mode !== 'custom';
+
+  const targetResult = state.task.results.find((r) => r.siteId === siteId);
+  if (targetResult && usePersistent && (state.task.status === 'running' || hasRunningQueueExcluding())) {
+    targetResult.status = 'running';
+    targetResult.stageText = '等待当前并发队列释放浏览器...';
+    targetResult.updatedAt = new Date().toISOString();
+    emitTaskEvent(taskId, 'site_update', { taskId, result: targetResult });
   }
 
-  const resolvedProxy = await resolveProxy(state.proxyConfig);
-  const usePersistent = state.proxyConfig?.mode !== 'custom';
+  const resolvedProxy = await resolveProxy(effectiveProxy);
   const session = await createBrowserSession(
     resolvedProxy,
     headless,
     usePersistent,
-    state.settings?.browser,
+    effectiveSettings?.browser,
   );
   try {
-    await runSingleSite(state.task, adapter, session.context, !headless, state.settings?.timeoutSec);
+    await runSingleSite(state.task, adapter, session.context, !headless, effectiveSettings?.timeoutSec, () => false);
     recalcTaskProgress(state.task);
     await saveTaskToHistory(state.task);
     emitTaskEvent(taskId, 'task_update', state.task);
@@ -160,6 +254,94 @@ export async function retrySiteInTask(taskId: string, siteId: string, headless =
     await session.close();
     await resolvedProxy.cleanup();
   }
+}
+
+/** 批量重试任务中所有失败/已跳过的站点（复用单个浏览器会话并发执行，速度快 3~5 倍） */
+export async function retryFailedSitesInTask(
+  taskId: string,
+  override?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<DetectTask> {
+  const state = await ensureTaskState(taskId, override);
+  if (state.task.status === 'running' && !state.cancelled) {
+    throw new Error('当前任务正在采集中，请等待完成或先停止后再批量重试');
+  }
+
+  const retryTargets = state.task.results
+    .filter((r) => r.status === 'error' || (r.status === 'skipped' && r.stageText === '已手动停止'))
+    .map((r) => getAdapterById(r.siteId))
+    .filter((a): a is SiteAdapter => Boolean(a));
+
+  if (retryTargets.length === 0) {
+    return state.task;
+  }
+
+  const effectiveProxy = override?.proxy ?? state.proxyConfig;
+  const effectiveSettings = override?.settings ?? state.settings;
+  const usePersistent = effectiveProxy?.mode !== 'custom';
+  const now = new Date().toISOString();
+
+  for (const adapter of retryTargets) {
+    const r = state.task.results.find((item) => item.siteId === adapter.meta.id);
+    if (r) {
+      r.status = 'queued';
+      r.stageText = '排队重试中...';
+      r.errorMessage = undefined;
+      r.updatedAt = now;
+    }
+  }
+
+  state.cancelled = false;
+  state.task.cancelled = false;
+  state.task.status = 'running';
+  recalcTaskProgress(state.task);
+  emitTaskEvent(taskId, 'task_update', state.task);
+
+  const resolvedProxy = await resolveProxy(effectiveProxy);
+  const session = await createBrowserSession(
+    resolvedProxy,
+    true,
+    usePersistent,
+    effectiveSettings?.browser,
+  );
+  state.abortSession = () => session.close();
+
+  try {
+    const queue = [...retryTargets];
+    const desiredConcurrency = Math.min(Math.max(effectiveSettings?.concurrency || appConfig.concurrency, 1), 6);
+    const workerCount = Math.min(desiredConcurrency, queue.length);
+
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (queue.length > 0 && !state.cancelled) {
+        const adapter = queue.shift();
+        if (!adapter) break;
+        await runSingleSite(
+          state.task,
+          adapter,
+          session.context,
+          false,
+          effectiveSettings?.timeoutSec,
+          () => state.cancelled,
+        );
+        recalcTaskProgress(state.task);
+        if (!state.cancelled) {
+          await saveTaskToHistory(state.task);
+        }
+      }
+    });
+
+    await Promise.all(workers);
+  } finally {
+    state.abortSession = undefined;
+    await session.close();
+    await resolvedProxy.cleanup();
+    recalcTaskProgress(state.task);
+    state.task.status = 'completed';
+    state.task.finishedAt = new Date().toISOString();
+    await saveTaskToHistory(state.task);
+    emitTaskEvent(taskId, 'task_done', state.task);
+  }
+
+  return state.task;
 }
 
 /** 并发执行任务队列 */
@@ -172,62 +354,85 @@ async function executeTaskQueue(taskId: string, adapters: SiteAdapter[]): Promis
   let session: Awaited<ReturnType<typeof createBrowserSession>> | null = null;
 
   try {
+    if (state.cancelled) return;
     session = await createBrowserSession(
       resolvedProxy,
       true,
       usePersistent,
       state.settings?.browser,
     );
+    state.abortSession = () => (session ? session.close() : Promise.resolve());
+
+    if (state.cancelled) return;
+
     const queue = [...adapters];
     const desiredConcurrency = Math.min(Math.max(state.settings?.concurrency || appConfig.concurrency, 1), 6);
     const workerCount = Math.min(desiredConcurrency, queue.length);
 
     const workers = Array.from({ length: workerCount }, async () => {
-      while (queue.length > 0) {
+      while (queue.length > 0 && !state.cancelled) {
         const adapter = queue.shift();
-        if (!adapter || !session) break;
-        await runSingleSite(state.task, adapter, session.context, false, state.settings?.timeoutSec);
+        if (!adapter || !session || state.cancelled) break;
+        await runSingleSite(
+          state.task,
+          adapter,
+          session.context,
+          false,
+          state.settings?.timeoutSec,
+          () => state.cancelled,
+        );
         recalcTaskProgress(state.task);
-        await saveTaskToHistory(state.task);
+        if (!state.cancelled && activeTasks.get(taskId) === state) {
+          await saveTaskToHistory(state.task);
+        }
       }
     });
 
     await Promise.all(workers);
   } catch (err) {
-    const message = err instanceof Error ? err.message : '浏览器引擎启动失败';
-    for (const r of state.task.results) {
-      if (r.status === 'queued' || r.status === 'running') {
-        r.status = 'error';
-        r.errorMessage = message;
-        r.stageText = '引擎异常';
-        r.updatedAt = new Date().toISOString();
+    if (!state.cancelled) {
+      const message = err instanceof Error ? err.message : '浏览器引擎启动失败';
+      for (const r of state.task.results) {
+        if (r.status === 'queued' || r.status === 'running') {
+          r.status = 'error';
+          r.errorMessage = message;
+          r.stageText = '引擎异常';
+          r.updatedAt = new Date().toISOString();
+        }
       }
     }
   } finally {
+    state.abortSession = undefined;
     if (session) await session.close();
     await resolvedProxy.cleanup();
 
     recalcTaskProgress(state.task);
     state.task.status = 'completed';
     state.task.finishedAt = new Date().toISOString();
-    await saveTaskToHistory(state.task);
-    emitTaskEvent(taskId, 'task_done', state.task);
+    if (activeTasks.get(taskId) === state) {
+      await saveTaskToHistory(state.task);
+      emitTaskEvent(taskId, 'task_done', state.task);
+    }
   }
 }
 
-/** 执行单个站点的访问、清理、双图截图与摘要提取 */
+/** 执行单个站点的访问、清理、高质量压缩双图截图与摘要提取 */
 async function runSingleSite(
   task: DetectTask,
   adapter: SiteAdapter,
   context: BrowserContext,
   isManualVerification: boolean,
   timeoutSec?: number,
+  isCancelled: () => boolean = () => false,
 ): Promise<void> {
+  if (isCancelled()) return;
+
   const siteTimeoutMs = timeoutSec ? Math.min(Math.max(timeoutSec * 1000, 10000), 60000) : appConfig.siteTimeoutMs;
   const result = task.results.find((r) => r.siteId === adapter.meta.id);
   if (!result) return;
 
   const updateSite = (patch: Partial<SiteResult>) => {
+    if (isCancelled() && result.stageText === '已手动停止') return;
     Object.assign(result, patch, { updatedAt: new Date().toISOString() });
     emitTaskEvent(task.id, 'site_update', { taskId: task.id, result });
   };
@@ -263,22 +468,29 @@ async function runSingleSite(
         timeout: siteTimeoutMs,
       });
     } catch (navErr) {
-      await page.waitForTimeout(1000);
+      if (isCancelled()) return;
+      await page.waitForTimeout(800);
       await page.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
         timeout: siteTimeoutMs,
       });
     }
 
+    if (isCancelled()) return;
+
     if (adapter.performSearch) {
       updateSite({ stageText: '正在输入 IP 并查询...' });
       await adapter.performSearch(page, task.targetIp, task.mode);
     }
 
+    if (isCancelled()) return;
+
     updateSite({ stageText: '等待结果渲染...' });
     await adapter.waitForReady(page);
 
-    // 若为人工验证模式：先等待页面与验证框完整加载，再置顶窗口并持续等待用户完成验证（连续两次确认无拦截才放行）
+    if (isCancelled()) return;
+
+    // 若为人工验证模式：先等待页面与验证框完整加载，再置顶窗口并持续等待用户完成验证
     if (isManualVerification) {
       await page.bringToFront().catch(() => {});
       let clearStreak = 0;
@@ -290,7 +502,7 @@ async function runSingleSite(
         if (!stillBlocked) {
           clearStreak++;
           if (clearStreak >= 2) {
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(800);
             break;
           }
         } else {
@@ -344,6 +556,8 @@ async function runSingleSite(
       }
     }
 
+    if (isCancelled()) return;
+
     // 注入去广告 / 隐藏 Cookie 横幅 CSS
     if (adapter.cleanupCss) {
       await page.addStyleTag({ content: adapter.cleanupCss }).catch(() => {});
@@ -354,41 +568,47 @@ async function runSingleSite(
     const taskCaptureDir = path.join(capturesDir, task.id);
     await fs.mkdir(taskCaptureDir, { recursive: true });
 
-    const cardFilename = `${adapter.meta.id}_card.png`;
-    const fullFilename = `${adapter.meta.id}_full.png`;
+    // 采用 1.5x Retina 高质量 JPEG (quality 88)：文字锐度几乎无损，体积与离线报告大小直降 80%+
+    const cardFilename = `${adapter.meta.id}_card.jpg`;
+    const fullFilename = `${adapter.meta.id}_full.jpg`;
     const cardPath = path.join(taskCaptureDir, cardFilename);
     const fullPath = path.join(taskCaptureDir, fullFilename);
 
     // 1. 采集完整页面长图（若超长页触发 Chromium 纹理上限，自动降级为首屏高清图）
+    let fullFellBackToViewport = false;
     try {
       await page.screenshot({
         path: fullPath,
         fullPage: true,
-        type: 'png',
+        type: 'jpeg',
+        quality: 88,
         animations: 'disabled',
         timeout: 15000,
       });
     } catch {
+      fullFellBackToViewport = true;
       await page.screenshot({
         path: fullPath,
         fullPage: false,
-        type: 'png',
+        type: 'jpeg',
+        quality: 88,
         animations: 'disabled',
         timeout: 12000,
       });
     }
 
-    // 2. 采集核心结果区截图（短超时快速匹配裁剪选择器，任何异常自动降级首屏）
+    // 2. 采集核心结果区截图（短超时快速匹配裁剪选择器，未命中时智能复用或降级首屏）
     let clipped = false;
     if (adapter.clipSelectors && adapter.clipSelectors.length > 0) {
       for (const selector of adapter.clipSelectors) {
         const locator = page.locator(selector).first();
-        const box = await locator.boundingBox({ timeout: 1200 }).catch(() => null);
+        const box = await locator.boundingBox({ timeout: 1000 }).catch(() => null);
         if (box && box.width >= 320 && box.height >= 160) {
           try {
             await page.screenshot({
               path: cardPath,
-              type: 'png',
+              type: 'jpeg',
+              quality: 88,
               animations: 'disabled',
               timeout: 12000,
               clip: {
@@ -407,13 +627,18 @@ async function runSingleSite(
       }
     }
     if (!clipped) {
-      await page.screenshot({
-        path: cardPath,
-        fullPage: false,
-        type: 'png',
-        animations: 'disabled',
-        timeout: 12000,
-      });
+      if (fullFellBackToViewport) {
+        await fs.copyFile(fullPath, cardPath);
+      } else {
+        await page.screenshot({
+          path: cardPath,
+          fullPage: false,
+          type: 'jpeg',
+          quality: 88,
+          animations: 'disabled',
+          timeout: 12000,
+        });
+      }
     }
 
     // 3. 提取结构化摘要
@@ -429,8 +654,9 @@ async function runSingleSite(
       summary: summary || undefined,
     });
   } catch (err) {
+    if (isCancelled()) return;
+
     const rawMsg = (err instanceof Error ? err.message : '页面加载或截图失败')
-      // 清除 Playwright 日志中的 ANSI 控制符
       .replace(/\u001b\[[0-9;]*m/g, '')
       .split('\n')[0]
       .trim();

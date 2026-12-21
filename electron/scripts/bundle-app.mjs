@@ -29,8 +29,8 @@ async function main() {
     format: 'esm',
     minify: true,
     sourcemap: false,
-    // playwright 含平台动态加载脚本，保留走外部 node_modules；其余全打入单文件
-    external: ['playwright', 'playwright-core'],
+    // playwright-core 含平台动态加载脚本，保留走外部 node_modules；其余全打入单文件
+    external: ['playwright-core'],
     banner: {
       js: `import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);`,
     },

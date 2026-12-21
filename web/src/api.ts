@@ -25,12 +25,21 @@ export async function fetchSites(): Promise<SiteMeta[]> {
   return data.sites;
 }
 
-export async function fetchNetworkStatus(): Promise<NetworkStatus> {
-  return parseJson<NetworkStatus>(await fetch('/api/network-status'));
+export async function fetchNetworkStatus(forceRefresh = false): Promise<NetworkStatus> {
+  const url = forceRefresh ? '/api/network-status?refresh=1' : '/api/network-status';
+  return parseJson<NetworkStatus>(await fetch(url));
 }
 
-export async function fetchMyIp(): Promise<{ profile: IpProfile; latencyMs: number }> {
-  return parseJson<{ profile: IpProfile; latencyMs: number }>(await fetch('/api/my-ip'));
+export async function fetchMyIp(payload?: {
+  proxy?: ProxyConfig;
+  settings?: EngineSettings;
+}): Promise<{ profile: IpProfile; latencyMs: number }> {
+  const res = await fetch('/api/my-ip', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  return parseJson<{ profile: IpProfile; latencyMs: number }>(res);
 }
 
 export async function testProxyConnection(
@@ -60,17 +69,50 @@ export async function createDetectTask(payload: {
   return data.task;
 }
 
-export async function retrySite(taskId: string, siteId: string): Promise<DetectTask> {
-  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sites/${encodeURIComponent(siteId)}/retry`, {
+export async function cancelDetectTaskApi(taskId: string): Promise<DetectTask> {
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
   });
   const data = await parseJson<{ task: DetectTask }>(res);
   return data.task;
 }
 
-export async function triggerManualVerify(taskId: string, siteId: string): Promise<DetectTask> {
+export async function retryFailedSitesApi(
+  taskId: string,
+  payload?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<DetectTask> {
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/retry-failed`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await parseJson<{ task: DetectTask }>(res);
+  return data.task;
+}
+
+export async function retrySite(
+  taskId: string,
+  siteId: string,
+  payload?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<DetectTask> {
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sites/${encodeURIComponent(siteId)}/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await parseJson<{ task: DetectTask }>(res);
+  return data.task;
+}
+
+export async function triggerManualVerify(
+  taskId: string,
+  siteId: string,
+  payload?: { proxy?: ProxyConfig; settings?: EngineSettings },
+): Promise<DetectTask> {
   const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sites/${encodeURIComponent(siteId)}/manual`, {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
   });
   const data = await parseJson<{ task: DetectTask }>(res);
   return data.task;

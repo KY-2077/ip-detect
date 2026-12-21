@@ -18,36 +18,59 @@ export interface ResolvedPlaywrightProxy {
   cleanup: () => Promise<void>;
 }
 
-/** 读取 Windows 当前启用的系统代理（如 127.0.0.1:7890） */
-export async function detectWindowsSystemProxy(): Promise<string | null> {
+let cachedSystemProxy: { value: string | null; expiresAt: number } | null = null;
+
+/** 读取 Windows 当前启用的系统代理（如 127.0.0.1:7890），内置 2.5s 短缓存避免频繁派生 reg.exe */
+export async function detectWindowsSystemProxy(forceRefresh = false): Promise<string | null> {
   if (process.platform !== 'win32') return null;
-  try {
-    const { stdout } = await execFileAsync(
-      'reg',
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-      { timeout: 3000 },
-    );
-    const enabledMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
-    if (!enabledMatch || Number.parseInt(enabledMatch[1], 16) !== 1) {
+  const now = Date.now();
+  if (!forceRefresh && cachedSystemProxy && now < cachedSystemProxy.expiresAt) {
+    return cachedSystemProxy.value;
+  }
+
+  const detected = await (async (): Promise<string | null> => {
+    try {
+      const { stdout } = await execFileAsync(
+        'reg',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        { timeout: 3000 },
+      );
+      const enabledMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+      if (!enabledMatch || Number.parseInt(enabledMatch[1], 16) !== 1) {
+        return null;
+      }
+      const serverMatch = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+      const rawServer = serverMatch?.[1]?.trim();
+      if (!rawServer) return null;
+
+      // 兼容 "http=127.0.0.1:7890;https=127.0.0.1:7890"、"socks=127.0.0.1:10808" 与 "127.0.0.1:7890"
+      if (rawServer.includes('=')) {
+        const parts = rawServer
+          .split(';')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const httpEntry =
+          parts.find((s) => /^http=/i.test(s)) || parts.find((s) => /^https=/i.test(s));
+        if (httpEntry) {
+          const addr = httpEntry.split('=')[1]?.trim();
+          return addr ? (addr.includes('://') ? addr : `http://${addr}`) : null;
+        }
+        const socksEntry = parts.find((s) => /^socks5?=/i.test(s));
+        if (socksEntry) {
+          const addr = socksEntry.split('=')[1]?.trim();
+          return addr ? (addr.includes('://') ? addr : `socks5://${addr}`) : null;
+        }
+        const fallbackAddr = parts[0]?.split('=')[1]?.trim();
+        return fallbackAddr ? `http://${fallbackAddr}` : null;
+      }
+      return rawServer.includes('://') ? rawServer : `http://${rawServer}`;
+    } catch {
       return null;
     }
-    const serverMatch = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
-    const rawServer = serverMatch?.[1]?.trim();
-    if (!rawServer) return null;
+  })();
 
-    // 兼容 "http=127.0.0.1:7890;https=127.0.0.1:7890" 与 "127.0.0.1:7890" 两种格式
-    if (rawServer.includes('=')) {
-      const httpPart = rawServer
-        .split(';')
-        .map((s) => s.trim())
-        .find((s) => s.toLowerCase().startsWith('http='));
-      const addr = httpPart ? httpPart.slice(5) : rawServer.split(';')[0].split('=')[1];
-      return addr ? `http://${addr}` : null;
-    }
-    return rawServer.includes('://') ? rawServer : `http://${rawServer}`;
-  } catch {
-    return null;
-  }
+  cachedSystemProxy = { value: detected, expiresAt: Date.now() + 2500 };
+  return detected;
 }
 
 /**

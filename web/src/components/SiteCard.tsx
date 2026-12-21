@@ -11,11 +11,12 @@ import {
   SkipForward,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { SiteResult } from '../types';
 
 interface SiteCardProps {
   result: SiteResult;
+  preferredImageMode: 'card' | 'full';
   onOpenLightbox: (siteId: string, mode: 'card' | 'full') => void;
   onRetry: (siteId: string) => void;
   onManualVerify: (siteId: string) => void;
@@ -28,10 +29,19 @@ const riskBadgeStyle = {
   unknown: 'bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-600/15',
 };
 
-export function SiteCard({ result, onOpenLightbox, onRetry, onManualVerify }: SiteCardProps) {
-  // 默认展示完整页面图，支持卡片内上下滚动浏览全部内容
-  const [imageMode, setImageMode] = useState<'card' | 'full'>('full');
+export function SiteCard({
+  result,
+  preferredImageMode,
+  onOpenLightbox,
+  onRetry,
+  onManualVerify,
+}: SiteCardProps) {
+  const [imageMode, setImageMode] = useState<'card' | 'full'>(preferredImageMode);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setImageMode(preferredImageMode);
+  }, [preferredImageMode]);
 
   const imgSrc = imageMode === 'full' ? result.fullImageUrl : result.cardImageUrl;
   const isWorking =

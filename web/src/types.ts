@@ -95,6 +95,7 @@ export interface DetectTask {
   createdAt: string;
   finishedAt?: string;
   status: 'running' | 'completed';
+  cancelled?: boolean;
   totalSites: number;
   completedSites: number;
   results: SiteResult[];

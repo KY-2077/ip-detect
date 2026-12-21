@@ -18,7 +18,22 @@ export async function startServer(customPort?: number): Promise<{ port: number; 
   serverInstance = app;
 
   await app.register(cors, {
-    origin: true,
+    origin: (origin, cb) => {
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      try {
+        const { hostname } = new URL(origin);
+        if (hostname === '127.0.0.1' || hostname === 'localhost') {
+          cb(null, true);
+          return;
+        }
+      } catch {
+        // 非法 Origin 直接拒绝
+      }
+      cb(new Error('Not allowed by local CORS policy'), false);
+    },
   });
 
   await app.register(fastifyStatic, {

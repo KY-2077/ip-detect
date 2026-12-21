@@ -21,6 +21,13 @@ export function ProxyModal({ open, value, onChange, onClose }: ProxyModalProps) 
   } | null>(null);
 
   useEffect(() => {
+    if (open) {
+      setDraft(value);
+      setTestResult(null);
+    }
+  }, [open, value]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();

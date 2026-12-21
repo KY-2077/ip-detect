@@ -103,7 +103,7 @@ export function getAppVersion(): string {
   } catch {
     // 忽略读取失败，回退默认版本号
   }
-  cachedAppVersion = '1.0.2';
+  cachedAppVersion = '1.1.0';
   return cachedAppVersion;
 }
 
@@ -488,18 +488,40 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   };
 }
 
+function isAllowedReleaseDownloadUrl(urlStr: string): boolean {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'https:') return false;
+    const prefix = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/`.toLowerCase();
+    return (
+      u.hostname.toLowerCase() === 'github.com' &&
+      u.pathname.toLowerCase().startsWith(prefix) &&
+      u.pathname.toLowerCase().endsWith('.exe')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function startUpdateDownload(params: {
   version: string;
   assetName: string;
   downloadUrl: string;
   expectedSize?: number | null;
 }): UpdateDownloadState {
+  const safeName = path.basename(params.assetName || '');
+  if (
+    !isAllowedReleaseDownloadUrl(params.downloadUrl) ||
+    !/^IP-Detect-(?:Setup|Portable)-[\w.-]+\.exe$/i.test(safeName)
+  ) {
+    throw new Error('非法的更新安装包下载地址，已被安全策略拦截');
+  }
+
   if (downloadState.status === 'downloading') {
     return getDownloadState();
   }
 
   const updatesDir = path.join(os.tmpdir(), 'ip-detect-updates');
-  const safeName = path.basename(params.assetName);
   const targetPath = path.join(updatesDir, safeName);
   const partPath = `${targetPath}.part`;
 

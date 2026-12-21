@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { chromium, type Browser, type BrowserContext } from 'playwright';
+import { existsSync, readdirSync } from 'node:fs';
+import path from 'node:path';
+import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { browserProfileDir } from '../config.js';
 import type { BrowserPreference } from '../types.js';
 import type { ResolvedPlaywrightProxy } from './proxyManager.js';
@@ -12,28 +13,39 @@ const COMMON_ARGS = [
   '--disable-dev-shm-usage',
 ];
 
-/** 探测本机可用的 Chromium 系浏览器（兼容 Chrome / Edge / Playwright Chromium） */
-export function detectAvailableBrowsers(): Array<{
+const CHROME_WIN_PATHS = () => [
+  `${process.env.ProgramFiles || ''}\\Google\\Chrome\\Application\\chrome.exe`,
+  `${process.env['ProgramFiles(x86)'] || ''}\\Google\\Chrome\\Application\\chrome.exe`,
+  `${process.env.LocalAppData || ''}\\Google\\Chrome\\Application\\chrome.exe`,
+];
+
+const EDGE_WIN_PATHS = () => [
+  `${process.env['ProgramFiles(x86)'] || ''}\\Microsoft\\Edge\\Application\\msedge.exe`,
+  `${process.env.ProgramFiles || ''}\\Microsoft\\Edge\\Application\\msedge.exe`,
+];
+
+let cachedBrowsers: {
+  list: Array<{ id: Exclude<BrowserPreference, 'auto'>; name: string }>;
+  expiresAt: number;
+} | null = null;
+
+/** 探测本机可用的 Chromium 系浏览器（兼容 Chrome / Edge / Playwright Chromium），带 60s 缓存 */
+export function detectAvailableBrowsers(forceRefresh = false): Array<{
   id: Exclude<BrowserPreference, 'auto'>;
   name: string;
 }> {
+  const now = Date.now();
+  if (!forceRefresh && cachedBrowsers && now < cachedBrowsers.expiresAt) {
+    return cachedBrowsers.list;
+  }
+
   const found: Array<{ id: Exclude<BrowserPreference, 'auto'>; name: string }> = [];
 
   if (process.platform === 'win32') {
-    const chromeCandidates = [
-      `${process.env.ProgramFiles || ''}\\Google\\Chrome\\Application\\chrome.exe`,
-      `${process.env['ProgramFiles(x86)'] || ''}\\Google\\Chrome\\Application\\chrome.exe`,
-      `${process.env.LocalAppData || ''}\\Google\\Chrome\\Application\\chrome.exe`,
-    ];
-    if (chromeCandidates.some((p) => p && existsSync(p))) {
+    if (CHROME_WIN_PATHS().some((p) => p && existsSync(p))) {
       found.push({ id: 'chrome', name: 'Google Chrome' });
     }
-
-    const edgeCandidates = [
-      `${process.env['ProgramFiles(x86)'] || ''}\\Microsoft\\Edge\\Application\\msedge.exe`,
-      `${process.env.ProgramFiles || ''}\\Microsoft\\Edge\\Application\\msedge.exe`,
-    ];
-    if (edgeCandidates.some((p) => p && existsSync(p))) {
+    if (EDGE_WIN_PATHS().some((p) => p && existsSync(p))) {
       found.push({ id: 'msedge', name: 'Microsoft Edge' });
     }
   } else {
@@ -50,6 +62,7 @@ export function detectAvailableBrowsers(): Array<{
     // 未安装 Playwright 内置浏览器时忽略
   }
 
+  cachedBrowsers = { list: found, expiresAt: now + 60000 };
   return found;
 }
 
@@ -61,10 +74,38 @@ function getLaunchOrder(preference: BrowserPreference = 'auto'): Array<'chrome' 
   return ['chrome', 'msedge', 'chromium'];
 }
 
+/** 优先从本地浏览器安装目录零开销读取版本号（0ms，免拉起临时无头进程），失败再回退进程探测 */
+function readLocalBrowserVersionFast(channel: 'chrome' | 'msedge' | 'chromium'): string | null {
+  if (process.platform !== 'win32' || channel === 'chromium') return null;
+  const candidates = channel === 'chrome' ? CHROME_WIN_PATHS() : EDGE_WIN_PATHS();
+  for (const exePath of candidates) {
+    if (!exePath || !existsSync(exePath)) continue;
+    try {
+      const appDir = path.dirname(exePath);
+      const verDirs = readdirSync(appDir).filter((name) => /^\d+\.\d+\.\d+\.\d+$/.test(name));
+      if (verDirs.length > 0) {
+        verDirs.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        return verDirs[0];
+      }
+    } catch {
+      // 忽略目录读取异常
+    }
+  }
+  return null;
+}
+
 /** 动态探测与当前选定内核一致的真实 User-Agent，避免版本号失配 */
 const cachedUaByChannel = new Map<string, string>();
 async function getMatchingUserAgent(channel: 'chrome' | 'msedge' | 'chromium'): Promise<string | undefined> {
   if (cachedUaByChannel.has(channel)) return cachedUaByChannel.get(channel);
+
+  const fastVer = readLocalBrowserVersionFast(channel);
+  if (fastVer) {
+    const ua = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fastVer} Safari/537.36`;
+    cachedUaByChannel.set(channel, ua);
+    return ua;
+  }
+
   try {
     const tmp = await chromium.launch({
       headless: true,

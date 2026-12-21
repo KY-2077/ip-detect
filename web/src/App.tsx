@@ -3,12 +3,16 @@ import {
   Check,
   Clock,
   Columns2,
+  Copy,
+  Crop,
   Download,
+  FileText,
   Globe,
   History,
   LayoutGrid,
   Loader2,
   LocateFixed,
+  Maximize,
   MoreHorizontal,
   Play,
   Power,
@@ -19,13 +23,16 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  cancelDetectTaskApi,
   checkForUpdatesApi,
   clearAllCache,
   createDetectTask,
+  deleteHistoryItem,
   fetchHistory,
   fetchMyIp,
   fetchNetworkStatus,
@@ -34,12 +41,14 @@ import {
   getExportHtmlUrl,
   installUpdateApi,
   resetBrowserState,
+  retryFailedSitesApi,
   retrySite,
   saveUpdateSettingsApi,
   shutdownBackendServer,
   startUpdateDownloadApi,
   triggerManualVerify,
 } from './api';
+import { HistoryDrawer } from './components/HistoryDrawer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { ProxyModal } from './components/ProxyModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -52,6 +61,7 @@ import type {
   DetectMode,
   DetectTask,
   EngineSettings,
+  IpProfile,
   NetworkStatus,
   ProxyConfig,
   SiteMeta,
@@ -60,6 +70,13 @@ import type {
   UpdateDownloadState,
   UpdateSettings,
 } from './types';
+
+const STORAGE_KEYS = {
+  engineSettings: 'ip_detect_engine_settings_v1',
+  proxyConfig: 'ip_detect_proxy_config_v1',
+  selectedSites: 'ip_detect_selected_sites_v1',
+  viewPrefs: 'ip_detect_view_prefs_v1',
+};
 
 const DEFAULT_PROXY: ProxyConfig = {
   mode: 'system',
@@ -77,20 +94,90 @@ const DEFAULT_SETTINGS: EngineSettings = {
   exitIpStrategy: 'standard',
 };
 
+function loadJsonFromStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return { ...fallback, ...(JSON.parse(raw) as Partial<T>) };
+  } catch {
+    return fallback;
+  }
+}
+
+function loadSavedSiteIds(): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.selectedSites);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every((x) => typeof x === 'string') ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildPlainTextSummary(task: DetectTask): string {
+  const geo = [task.ipProfile?.country, task.ipProfile?.region, task.ipProfile?.city, task.ipProfile?.org]
+    .filter(Boolean)
+    .join(' · ');
+  const lines: string[] = [
+    `【IP Detect 多源纯净度报告】`,
+    `目标 IP：${task.targetIp} (${task.mode === 'local' ? '本机出口' : '指定 IP'} / ${task.proxyLabel})`,
+    ...(geo ? [`基础归属：${geo}`] : []),
+    `检测时间：${new Date(task.createdAt).toLocaleString('zh-CN')}`,
+    `----------------------------------------`,
+  ];
+
+  for (const r of task.results) {
+    if (r.status === 'done') {
+      const parts = [
+        r.summary?.scoreText,
+        r.summary?.isp,
+        ...(r.summary?.tags || []),
+      ].filter(Boolean);
+      lines.push(`• ${r.siteName}: ${parts.length > 0 ? parts.join(' | ') : '已采集截图'}`);
+    } else if (r.status === 'challenge') {
+      lines.push(`• ${r.siteName}: 需人工验证`);
+    } else if (r.status === 'skipped') {
+      lines.push(`• ${r.siteName}: 已跳过 (${r.stageText || ''})`);
+    } else {
+      lines.push(`• ${r.siteName}: 失败`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export function App() {
+  const initialViewPrefs = loadJsonFromStorage<{
+    viewMode: 'grid' | 'split';
+    preferredImageMode: 'card' | 'full';
+  }>(STORAGE_KEYS.viewPrefs, { viewMode: 'grid', preferredImageMode: 'full' });
+
   const [sites, setSites] = useState<SiteMeta[]>([]);
   const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
   const [mode, setMode] = useState<DetectMode>('local');
   const [ipInput, setIpInput] = useState('');
-  const [proxyConfig, setProxyConfig] = useState<ProxyConfig>(DEFAULT_PROXY);
-  const [engineSettings, setEngineSettings] = useState<EngineSettings>(DEFAULT_SETTINGS);
+  const [proxyConfig, setProxyConfig] = useState<ProxyConfig>(() =>
+    loadJsonFromStorage(STORAGE_KEYS.proxyConfig, DEFAULT_PROXY),
+  );
+  const [engineSettings, setEngineSettings] = useState<EngineSettings>(() =>
+    loadJsonFromStorage(STORAGE_KEYS.engineSettings, DEFAULT_SETTINGS),
+  );
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
+  const [previewExitIp, setPreviewExitIp] = useState<{
+    profile: IpProfile;
+    latencyMs: number;
+  } | null>(null);
 
   /** 当前展示的任务（打开页面默认 null，进入干净桌面工作台） */
   const [activeTask, setActiveTask] = useState<DetectTask | null>(null);
-  /** 本地硬盘保留的最新 1 次缓存结果 */
-  const [cachedLastTask, setCachedLastTask] = useState<DetectTask | null>(null);
-  const [viewMode, setViewMode] = useState<'grid' | 'split'>('grid');
+  /** 本地硬盘保留的最近最多 5 次历史结果 */
+  const [historyList, setHistoryList] = useState<DetectTask[]>([]);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+
+  const [viewMode, setViewMode] = useState<'grid' | 'split'>(initialViewPrefs.viewMode);
+  const [preferredImageMode, setPreferredImageMode] = useState<'card' | 'full'>(
+    initialViewPrefs.preferredImageMode,
+  );
 
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
@@ -102,16 +189,21 @@ export function App() {
   }>({ siteId: null, mode: 'full' });
 
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
   const [resolvingMyIp, setResolvingMyIp] = useState(false);
+  const [previewingExit, setPreviewingExit] = useState(false);
   const [refreshingNet, setRefreshingNet] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [resettingBrowser, setResettingBrowser] = useState(false);
+  const [copiedIp, setCopiedIp] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
   const [serverStopped, setServerStopped] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.0.2');
+  const [appVersion, setAppVersion] = useState('1.1.0');
   const [desktopMode, setDesktopMode] = useState<DesktopMode>('web');
   const [updateSettings, setUpdateSettings] = useState<UpdateSettings>({
     autoCheckOnStartup: true,
@@ -134,6 +226,55 @@ export function App() {
   const [installUpdateMessage, setInstallUpdateMessage] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const sitesLoadedRef = useRef(false);
+
+  // 持久化引擎设置、视图偏好、非密码代理参数与勾选站点
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.engineSettings, JSON.stringify(engineSettings));
+    } catch {
+      // 忽略隐私模式限制
+    }
+  }, [engineSettings]);
+
+  useEffect(() => {
+    try {
+      // 遵循安全红线：代理密码仅保留在当前运行内存中，不明文写入 localStorage
+      const safeProxy: ProxyConfig = { ...proxyConfig, password: '' };
+      window.localStorage.setItem(STORAGE_KEYS.proxyConfig, JSON.stringify(safeProxy));
+    } catch {
+      // 忽略存储限制
+    }
+    setPreviewExitIp(null);
+  }, [proxyConfig]);
+
+  useEffect(() => {
+    setPreviewExitIp(null);
+  }, [engineSettings.exitIpStrategy]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEYS.viewPrefs,
+        JSON.stringify({ viewMode, preferredImageMode }),
+      );
+    } catch {
+      // 忽略存储限制
+    }
+  }, [viewMode, preferredImageMode]);
+
+  useEffect(() => {
+    if (!sitesLoadedRef.current) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.selectedSites, JSON.stringify(selectedSiteIds));
+    } catch {
+      // 忽略存储限制
+    }
+  }, [selectedSiteIds]);
+
+  const upsertHistoryState = (task: DetectTask) => {
+    setHistoryList((prev) => [task, ...prev.filter((item) => item.id !== task.id)].slice(0, 5));
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -159,7 +300,7 @@ export function App() {
           // 启动静默检查失败不打扰用户正常使用
         }
       })();
-    }, 1200);
+    }, 1000);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -262,14 +403,23 @@ export function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [siteList, historyList, netStatus] = await Promise.all([
+        const [siteList, savedHistory, netStatus] = await Promise.all([
           fetchSites(),
           fetchHistory(),
           fetchNetworkStatus().catch(() => null),
         ]);
         setSites(siteList);
-        setSelectedSiteIds(siteList.filter((s) => s.implemented && s.defaultEnabled).map((s) => s.id));
-        setCachedLastTask(historyList[0] || null);
+        const implementedIds = new Set(siteList.filter((s) => s.implemented).map((s) => s.id));
+        const savedIds = loadSavedSiteIds()?.filter((id) => implementedIds.has(id));
+        if (savedIds && savedIds.length > 0) {
+          setSelectedSiteIds(savedIds);
+        } else {
+          setSelectedSiteIds(
+            siteList.filter((s) => s.implemented && s.defaultEnabled).map((s) => s.id),
+          );
+        }
+        sitesLoadedRef.current = true;
+        setHistoryList(savedHistory);
         setNetworkStatus(netStatus);
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : '无法连接本地后端服务');
@@ -283,8 +433,13 @@ export function App() {
   const refreshNetworkStatus = async (showSpinner = false) => {
     if (showSpinner) setRefreshingNet(true);
     try {
-      const netStatus = await fetchNetworkStatus();
-      setNetworkStatus(netStatus);
+      const netStatus = await fetchNetworkStatus(showSpinner);
+      setNetworkStatus((prev) => {
+        if (prev && prev.systemProxy !== netStatus.systemProxy) {
+          setPreviewExitIp(null);
+        }
+        return netStatus;
+      });
     } catch {
       // 忽略偶发轮询异常
     } finally {
@@ -292,17 +447,23 @@ export function App() {
     }
   };
 
-  /** 实时监测系统代理变化：切回窗口立即刷新 + 每 4 秒静默同步本地代理开关状态 */
+  /** 智能监测系统代理变化：切回前台立即刷新 + 前台每 8 秒轻量同步（最小化在后台时自动休眠零开销） */
   useEffect(() => {
-    const onFocus = () => {
-      void refreshNetworkStatus(false);
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        void refreshNetworkStatus(false);
+      }
     };
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
     const timer = window.setInterval(() => {
-      void refreshNetworkStatus(false);
-    }, 4000);
+      if (!document.hidden) {
+        void refreshNetworkStatus(false);
+      }
+    }, 8000);
     return () => {
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
       window.clearInterval(timer);
     };
   }, []);
@@ -358,13 +519,13 @@ export function App() {
     es.addEventListener('task_update', (e) => {
       const task = JSON.parse((e as MessageEvent).data) as DetectTask;
       setActiveTask(task);
-      setCachedLastTask(task);
+      upsertHistoryState(task);
     });
 
     es.addEventListener('task_done', (e) => {
       const task = JSON.parse((e as MessageEvent).data) as DetectTask;
       setActiveTask(task);
-      setCachedLastTask(task);
+      upsertHistoryState(task);
       es.close();
     });
 
@@ -394,7 +555,7 @@ export function App() {
         settings: engineSettings,
       });
       setActiveTask(task);
-      setCachedLastTask(task);
+      upsertHistoryState(task);
       connectTaskStream(task.id);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : '启动检测任务失败');
@@ -403,15 +564,64 @@ export function App() {
     }
   };
 
+  const handleCancelDetect = async () => {
+    if (!activeTask || activeTask.status !== 'running') return;
+    setCancelling(true);
+    try {
+      eventSourceRef.current?.close();
+      const updated = await cancelDetectTaskApi(activeTask.id);
+      setActiveTask(updated);
+      upsertHistoryState(updated);
+      setInfoBanner('已停止当前检测任务，未完成的站点可随时单独或批量重试。');
+      setTimeout(() => setInfoBanner(null), 3500);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '停止任务失败');
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleRetryFailedSites = async () => {
+    if (!activeTask) return;
+    setRetryingFailed(true);
+    setErrorBanner(null);
+    try {
+      connectTaskStream(activeTask.id);
+      const updated = await retryFailedSitesApi(activeTask.id, {
+        proxy: proxyConfig,
+        settings: engineSettings,
+      });
+      setActiveTask(updated);
+      upsertHistoryState(updated);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '批量重试失败');
+    } finally {
+      setRetryingFailed(false);
+    }
+  };
+
+  const handlePreviewExitIp = async () => {
+    setPreviewingExit(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetchMyIp({ proxy: proxyConfig, settings: engineSettings });
+      setPreviewExitIp(res);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '探测当前出口 IP 失败');
+    } finally {
+      setPreviewingExit(false);
+    }
+  };
+
   const handleFillMyIp = async () => {
     setResolvingMyIp(true);
     setErrorBanner(null);
     try {
-      const res = await fetchMyIp();
+      const res = await fetchMyIp({ proxy: proxyConfig, settings: engineSettings });
       setIpInput(res.profile.ip);
       setMode('custom');
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : '获取本机 IP 失败');
+      setErrorBanner(err instanceof Error ? err.message : '获取当前出口 IP 失败');
     } finally {
       setResolvingMyIp(false);
     }
@@ -442,9 +652,12 @@ export function App() {
   const handleRetrySite = async (siteId: string) => {
     if (!activeTask) return;
     try {
-      const updated = await retrySite(activeTask.id, siteId);
+      const updated = await retrySite(activeTask.id, siteId, {
+        proxy: proxyConfig,
+        settings: engineSettings,
+      });
       setActiveTask(updated);
-      setCachedLastTask(updated);
+      upsertHistoryState(updated);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : '单站重试失败');
     }
@@ -453,22 +666,41 @@ export function App() {
   const handleManualVerify = async (siteId: string) => {
     if (!activeTask) return;
     try {
-      const updated = await triggerManualVerify(activeTask.id, siteId);
+      const updated = await triggerManualVerify(activeTask.id, siteId, {
+        proxy: proxyConfig,
+        settings: engineSettings,
+      });
       setActiveTask(updated);
-      setCachedLastTask(updated);
+      upsertHistoryState(updated);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : '人工验证流程失败');
+    }
+  };
+
+  const handleDeleteHistoryItem = async (taskId: string) => {
+    try {
+      await deleteHistoryItem(taskId);
+      setHistoryList((prev) => {
+        const next = prev.filter((item) => item.id !== taskId);
+        if (activeTask?.id === taskId) {
+          setActiveTask(next[0] || null);
+        }
+        return next;
+      });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '删除历史记录失败');
     }
   };
 
   const handleClearCache = async () => {
     setClearingCache(true);
     setMoreMenuOpen(false);
+    setHistoryDrawerOpen(false);
     try {
       await clearAllCache();
       setActiveTask(null);
-      setCachedLastTask(null);
-      setInfoBanner('已清空本地截图缓存');
+      setHistoryList([]);
+      setInfoBanner('已清空全部本地检测历史与截图缓存');
       setTimeout(() => setInfoBanner(null), 3000);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : '清空缓存失败');
@@ -482,7 +714,7 @@ export function App() {
     setMoreMenuOpen(false);
     try {
       await resetBrowserState();
-      setInfoBanner('已重置本地 Chrome Profile（Cookie 与缓存已清空）');
+      setInfoBanner('已重置本地浏览器 Profile（通行 Cookie 与缓存已清空）');
       setTimeout(() => setInfoBanner(null), 3000);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : '重置浏览器状态失败');
@@ -499,7 +731,6 @@ export function App() {
         setInfoBanner('当前为桌面端模式，直接点击右上角「×」关闭窗口即可彻底退出');
       } else {
         setServerStopped(true);
-        // --app 独立窗口可直接关闭；若普通浏览器标签页拦截 close()，则保留已停止提示页
         setTimeout(() => {
           window.close();
         }, 120);
@@ -507,6 +738,28 @@ export function App() {
     } catch {
       setServerStopped(true);
       window.close();
+    }
+  };
+
+  const handleCopyTargetIp = async () => {
+    if (!activeTask) return;
+    try {
+      await navigator.clipboard.writeText(activeTask.targetIp);
+      setCopiedIp(true);
+      setTimeout(() => setCopiedIp(false), 1600);
+    } catch {
+      // 忽略剪贴板受限异常
+    }
+  };
+
+  const handleCopyTextSummary = async () => {
+    if (!activeTask) return;
+    try {
+      await navigator.clipboard.writeText(buildPlainTextSummary(activeTask));
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 1800);
+    } catch {
+      // 忽略剪贴板受限异常
     }
   };
 
@@ -525,14 +778,30 @@ export function App() {
   };
 
   const implementedSites = sites.filter((s) => s.implemented);
+  const cachedLastTask = historyList[0] || null;
   const progressPct =
     activeTask && activeTask.totalSites > 0
       ? Math.round((activeTask.completedSites / activeTask.totalSites) * 100)
       : 0;
 
-  const doneCount = activeTask?.results.filter((r) => r.status === 'done').length ?? 0;
+  const doneResults = activeTask?.results.filter((r) => r.status === 'done') ?? [];
+  const doneCount = doneResults.length;
   const challengeCount = activeTask?.results.filter((r) => r.status === 'challenge').length ?? 0;
   const errorCount = activeTask?.results.filter((r) => r.status === 'error').length ?? 0;
+  const retryableCount =
+    activeTask?.results.filter(
+      (r) => r.status === 'error' || (r.status === 'skipped' && r.stageText === '已手动停止'),
+    ).length ?? 0;
+
+  // 聚合多站综合画像速览
+  const highRiskHits = doneResults.filter((r) => r.summary?.riskLevel === 'high').length;
+  const lowRiskHits = doneResults.filter((r) => r.summary?.riskLevel === 'low').length;
+  const residentialHits = doneResults.filter((r) =>
+    (r.summary?.tags || []).some((t) => /住宅|家宽|家庭/.test(t)),
+  ).length;
+  const nativeHits = doneResults.filter((r) =>
+    (r.summary?.tags || []).some((t) => /原生/.test(t)),
+  ).length;
 
   if (serverStopped) {
     return (
@@ -552,7 +821,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
-      {/* 极简 56px 顶栏（对标 Vercel / Stripe，克制干净） */}
+      {/* 极简 56px 顶栏 */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6">
           {/* 左侧品牌 + 返回首页 */}
@@ -583,8 +852,23 @@ export function App() {
             )}
           </div>
 
-          {/* 右侧：检测设置（与左下角代理设置完全不重复）+ 更多维护菜单 */}
+          {/* 右侧：最近记录对比 + 检测设置 + 更多菜单 */}
           <div className="flex items-center gap-2">
+            {historyList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setHistoryDrawerOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 hover:text-slate-950"
+                title="查看与对比最近 5 次节点检测报告"
+              >
+                <History className="h-3.5 w-3.5 text-blue-600" />
+                <span>最近记录</span>
+                <span className="rounded-full bg-slate-100 px-1.5 py-0.2 font-mono text-[11px] font-semibold text-slate-600">
+                  {historyList.length}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setSettingsModalOpen(true)}
@@ -598,10 +882,13 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setMoreMenuOpen((o) => !o)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
-                title="更多设置"
+                className="relative inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                title="更多功能"
               >
                 <MoreHorizontal className="h-4 w-4" />
+                {updateCheckResult?.hasUpdate && !updateCheckResult.isIgnored && (
+                  <span className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-blue-600 ring-2 ring-white" />
+                )}
               </button>
 
               {moreMenuOpen && (
@@ -635,21 +922,26 @@ export function App() {
                   <button
                     type="button"
                     onClick={handleClearCache}
-                    disabled={clearingCache || !cachedLastTask || activeTask?.status === 'running'}
+                    disabled={clearingCache || historyList.length === 0 || activeTask?.status === 'running'}
                     className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    清空本地截图缓存
+                    清空本地历史缓存
                   </button>
-                  <div className="my-1 h-px bg-slate-100" />
-                  <button
-                    type="button"
-                    onClick={() => void handleShutdownServer()}
-                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-rose-50 hover:text-rose-700"
-                  >
-                    <Power className="h-3.5 w-3.5 text-rose-500" />
-                    停止后台服务
-                  </button>
+
+                  {desktopMode === 'web' && (
+                    <>
+                      <div className="my-1 h-px bg-slate-100" />
+                      <button
+                        type="button"
+                        onClick={() => void handleShutdownServer()}
+                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-rose-50 hover:text-rose-700"
+                      >
+                        <Power className="h-3.5 w-3.5 text-rose-500" />
+                        停止后台服务
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -680,20 +972,59 @@ export function App() {
         {activeTask ? (
           /* ================= 检测结果页 ================= */
           <>
-            {/* 1. 顶部精简 IP 画像与 KPI 统计卡（取代原缺陷胶囊条） */}
+            {/* 1. 顶部精简 IP 画像、综合风控速览与操作栏 */}
             <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-2xl font-bold tracking-tight text-slate-950">
                       {activeTask.targetIp}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyTargetIp()}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                      title="复制目标 IP 地址"
+                    >
+                      {copiedIp ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          <span className="text-emerald-700">已复制</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          复制 IP
+                        </>
+                      )}
+                    </button>
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
                       {activeTask.mode === 'local' ? '本机出口模式' : '指定 IP 模式'}
                     </span>
                     <span className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
                       {activeTask.proxyLabel}
                     </span>
+                    {residentialHits > 0 && (
+                      <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/15">
+                        住宅/家宽 ({residentialHits}站)
+                      </span>
+                    )}
+                    {nativeHits > 0 && (
+                      <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/15">
+                        原生 IP ({nativeHits}站)
+                      </span>
+                    )}
+                    {highRiskHits > 0 ? (
+                      <span className="rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 ring-1 ring-inset ring-rose-600/15">
+                        高风险告警 ({highRiskHits}站)
+                      </span>
+                    ) : (
+                      lowRiskHits >= 2 && (
+                        <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/15">
+                          风控表现纯净 ({lowRiskHits}站低风险)
+                        </span>
+                      )
+                    )}
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     {activeTask.ipProfile?.country && <span>{activeTask.ipProfile.country}</span>}
@@ -709,8 +1040,8 @@ export function App() {
                   </div>
                 </div>
 
-                {/* 右侧 KPI 指标 + 导出 + 重新检测 */}
-                <div className="flex flex-wrap items-center gap-2.5">
+                {/* 右侧 KPI 指标 + 复制摘要 + 导出 + 停止/批量重试/重新检测 */}
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3.5 py-2 text-xs">
                     <div className="flex items-center gap-1.5">
                       <span className="text-slate-500">完成</span>
@@ -719,50 +1050,96 @@ export function App() {
                       </span>
                     </div>
                     <span className="h-3.5 w-px bg-slate-200" />
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1" title="成功站点数">
                       <span className="h-2 w-2 rounded-full bg-emerald-500" />
                       <span className="font-mono font-semibold text-emerald-700">{doneCount}</span>
                     </div>
                     {challengeCount > 0 && (
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1" title="需人工验证站点数">
                         <span className="h-2 w-2 rounded-full bg-amber-500" />
                         <span className="font-mono font-semibold text-amber-700">{challengeCount}</span>
                       </div>
                     )}
                     {errorCount > 0 && (
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1" title="失败站点数">
                         <span className="h-2 w-2 rounded-full bg-rose-500" />
                         <span className="font-mono font-semibold text-rose-700">{errorCount}</span>
                       </div>
                     )}
                   </div>
 
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyTextSummary()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 hover:text-slate-950"
+                    title="一键复制纯文本多站风控摘要"
+                  >
+                    {copiedSummary ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        <span className="text-emerald-700">已复制摘要</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="h-3.5 w-3.5 text-slate-500" />
+                        复制摘要
+                      </>
+                    )}
+                  </button>
+
                   <a
                     href={getExportHtmlUrl(activeTask.id)}
                     download
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 hover:text-slate-950"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 hover:text-slate-950"
                   >
                     <Download className="h-3.5 w-3.5 text-blue-600" />
                     导出报告
                   </a>
 
-                  <button
-                    type="button"
-                    onClick={handleStartDetect}
-                    disabled={starting || activeTask.status === 'running'}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
-                  >
-                    {activeTask.status === 'running' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                    )}
-                    {activeTask.status === 'running' ? `采集中 ${progressPct}%` : '重新检测'}
-                  </button>
+                  {activeTask.status !== 'running' && retryableCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryFailedSites()}
+                      disabled={retryingFailed}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 shadow-xs transition hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${retryingFailed ? 'animate-spin' : ''}`} />
+                      重试未完成 ({retryableCount})
+                    </button>
+                  )}
+
+                  {activeTask.status === 'running' ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelDetect()}
+                      disabled={cancelling}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 shadow-xs transition hover:bg-rose-100 disabled:opacity-60"
+                    >
+                      {cancelling ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Square className="h-3 w-3 fill-current" />
+                      )}
+                      停止检测 ({progressPct}%)
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleStartDetect()}
+                      disabled={starting}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {starting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                      )}
+                      重新检测
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* 采集进行中显示极细进度条 */}
               {activeTask.status === 'running' && (
                 <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
                   <div
@@ -773,7 +1150,7 @@ export function App() {
               )}
             </section>
 
-            {/* 2. 图三同款「实测结果汇总表」（清晰扫读 14 站结论，点击直达对应截图） */}
+            {/* 2. 实测结果汇总表 */}
             <SummaryTable
               results={activeTask.results}
               onJumpToCard={handleJumpToCard}
@@ -782,36 +1159,68 @@ export function App() {
               onManualVerify={handleManualVerify}
             />
 
-            {/* 3. 截图区标题与视图切换 */}
-            <div className="flex items-center justify-between pt-1">
+            {/* 3. 截图区标题、全局「核心图/全页图」切换与视图切换 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <h2 className="text-sm font-semibold text-slate-900">
                 网页实拍截图 ({doneCount}/{activeTask.totalSites})
               </h2>
-              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('grid')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition ${
-                    viewMode === 'grid'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <LayoutGrid className="h-3.5 w-3.5" />
-                  对称网格
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('split')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition ${
-                    viewMode === 'split'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Columns2 className="h-3.5 w-3.5" />
-                  分栏精读
-                </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPreferredImageMode('card')}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                      preferredImageMode === 'card'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                    title="所有卡片优先显示核心结果裁剪图"
+                  >
+                    <Crop className="h-3.5 w-3.5" />
+                    核心区域
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreferredImageMode('full')}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
+                      preferredImageMode === 'full'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                    title="所有卡片显示完整页面长图"
+                  >
+                    <Maximize className="h-3.5 w-3.5" />
+                    完整长图
+                  </button>
+                </div>
+
+                <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition ${
+                      viewMode === 'grid'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    对称网格
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('split')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition ${
+                      viewMode === 'split'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Columns2 className="h-3.5 w-3.5" />
+                    分栏精读
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -822,6 +1231,7 @@ export function App() {
                   <SiteCard
                     key={result.siteId}
                     result={result}
+                    preferredImageMode={preferredImageMode}
                     onOpenLightbox={(siteId, imgMode) => setLightboxState({ siteId, mode: imgMode })}
                     onRetry={handleRetrySite}
                     onManualVerify={handleManualVerify}
@@ -831,19 +1241,21 @@ export function App() {
             ) : (
               <SplitReaderView
                 results={activeTask.results}
+                preferredImageMode={preferredImageMode}
                 onOpenLightbox={(siteId, imgMode) => setLightboxState({ siteId, mode: imgMode })}
                 onRetry={handleRetrySite}
+                onManualVerify={handleManualVerify}
               />
             )}
           </>
         ) : (
-          /* ================= 全宽对齐「桌面工作台」首页（保留大标题，主体适度下移） ================= */
+          /* ================= 全宽对齐「桌面工作台」首页 ================= */
           <section className="space-y-6 pt-5 pb-6">
             <h1 className="text-center text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">
               多源 IP 纯净度检测
             </h1>
 
-            {/* 1. 顶部全宽一体化任务启动栏（大小不变） */}
+            {/* 1. 顶部全宽一体化任务启动栏 */}
             <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs sm:p-5">
               <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
                 <div className="flex shrink-0 items-center gap-3">
@@ -876,7 +1288,7 @@ export function App() {
                   </div>
                 </div>
 
-                {/* 中间输入区或本机出口链路提示 */}
+                {/* 中间输入区或本机出口实时预览区 */}
                 {mode === 'custom' ? (
                   <div className="relative flex flex-1 items-center">
                     <input
@@ -884,21 +1296,22 @@ export function App() {
                       value={ipInput}
                       onChange={(e) => setIpInput(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && void handleStartDetect()}
-                      placeholder="输入 IPv4 或 IPv6 地址，例如 1.1.1.1"
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pr-24 pl-3.5 font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+                      placeholder="输入 IPv4 或 IPv6 地址，例如 1.1.1.1 或 2606:4700:4700::1111"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pr-28 pl-3.5 font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                     />
                     <button
                       type="button"
-                      onClick={handleFillMyIp}
+                      onClick={() => void handleFillMyIp()}
                       disabled={resolvingMyIp}
                       className="absolute right-1.5 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                      title="按当前代理与分流策略探测并填入出口 IP"
                     >
                       {resolvingMyIp ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
                         <LocateFixed className="h-3 w-3" />
                       )}
-                      填入本机
+                      填入当前出口
                     </button>
                   </div>
                 ) : (
@@ -911,31 +1324,74 @@ export function App() {
                             : 'bg-slate-400'
                         }`}
                       />
-                      <span className="shrink-0">当前网络环境：</span>
-                      <strong className="ml-1.5 truncate font-medium text-slate-800">
-                        {proxyConfig.mode === 'custom'
-                          ? `自定义代理 (${proxyConfig.protocol.toUpperCase()}://${proxyConfig.host}:${proxyConfig.port})`
-                          : networkStatus?.systemProxy
-                            ? `已接管系统代理 (${networkStatus.systemProxy.replace(/^https?:\/\//, '')})`
-                            : '本机直连网络（未开启系统代理）'}
-                      </strong>
+                      {previewExitIp ? (
+                        <div className="flex min-w-0 items-center gap-1.5 truncate">
+                          <span className="shrink-0 text-slate-500">当前出口预览：</span>
+                          <strong className="font-mono font-bold text-slate-900">
+                            {previewExitIp.profile.ip}
+                          </strong>
+                          <span className="truncate text-slate-600">
+                            {[
+                              previewExitIp.profile.country,
+                              previewExitIp.profile.city,
+                              previewExitIp.profile.asn,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                          <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                            {previewExitIp.latencyMs}ms
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="flex min-w-0 items-center truncate">
+                          <span className="shrink-0">检测策略：</span>
+                          <strong className="ml-1.5 truncate font-medium text-slate-800">
+                            {engineSettings.exitIpStrategy === 'claude_exit'
+                              ? '分流 AI 出口优先 · '
+                              : '通用标准出口 · '}
+                            {proxyConfig.mode === 'custom'
+                              ? `${proxyConfig.protocol.toUpperCase()}://${proxyConfig.host}:${proxyConfig.port}`
+                              : networkStatus?.systemProxy
+                                ? `系统代理 (${networkStatus.systemProxy.replace(/^https?:\/\//, '')})`
+                                : '本机直连网络'}
+                          </strong>
+                        </div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void refreshNetworkStatus(true)}
-                      disabled={refreshingNet}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-60"
-                      title="立即刷新当前系统代理状态"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${refreshingNet ? 'animate-spin text-blue-600' : ''}`} />
-                      刷新
-                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewExitIp()}
+                        disabled={previewingExit}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-700 transition hover:border-blue-300 hover:bg-blue-50 disabled:opacity-60"
+                        title="开测前快速确认当前代理节点的真实出口 IP"
+                      >
+                        {previewingExit ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <LocateFixed className="h-3 w-3" />
+                        )}
+                        {previewExitIp ? '重测出口' : '预览出口 IP'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void refreshNetworkStatus(true)}
+                        disabled={refreshingNet}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-60"
+                        title="立即同步系统代理开关状态"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${refreshingNet ? 'animate-spin text-blue-600' : ''}`} />
+                      </button>
+                    </div>
                   </div>
                 )}
 
                 <button
                   type="button"
-                  onClick={handleStartDetect}
+                  onClick={() => void handleStartDetect()}
                   disabled={starting}
                   className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-slate-900 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-600 disabled:opacity-60"
                 >
@@ -949,7 +1405,7 @@ export function App() {
               </div>
             </div>
 
-            {/* 2. 中部全宽 7×2 对称 14 站可视化矩阵（含分类微标与简短能力说明） */}
+            {/* 2. 中部全宽 7×2 对称 14 站可视化矩阵（两行完整描述对齐，不局促截断） */}
             <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
@@ -959,7 +1415,7 @@ export function App() {
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <button
                     type="button"
                     onClick={() => applyPreset('all')}
@@ -1047,7 +1503,10 @@ export function App() {
                       <div className="mt-0.5 w-full truncate text-[11px] text-slate-400">
                         {site.domain}
                       </div>
-                      <div className="mt-2 line-clamp-1 w-full text-[11px] text-slate-500" title={site.description}>
+                      <div
+                        className="mt-2 line-clamp-2 min-h-[32px] w-full text-[11px] leading-4 text-slate-500"
+                        title={site.description}
+                      >
                         {site.description}
                       </div>
                     </button>
@@ -1056,7 +1515,7 @@ export function App() {
               </div>
             </div>
 
-            {/* 3. 底部 2 列对称状态栏（左：网络链路；右：上次检测缓存） */}
+            {/* 3. 底部 2 列对称状态栏（左：网络链路；右：最近历史缓存与节点对比） */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-5 py-4 text-xs shadow-xs">
                 <div className="flex min-w-0 items-center gap-3">
@@ -1089,7 +1548,18 @@ export function App() {
                     <History className="h-4 w-4" />
                   </div>
                   <div className="min-w-0">
-                    <div className="font-semibold text-slate-900">最近一次检测缓存</div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-900">本地检测历史缓存</span>
+                      {historyList.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setHistoryDrawerOpen(true)}
+                          className="text-[11px] font-medium text-blue-600 hover:underline"
+                        >
+                          全部 {historyList.length} 条对比
+                        </button>
+                      )}
+                    </div>
                     {cachedLastTask ? (
                       <div className="mt-0.5 truncate text-slate-500">
                         <span className="font-mono font-semibold text-slate-800">{cachedLastTask.targetIp}</span>
@@ -1100,7 +1570,7 @@ export function App() {
                         </span>
                       </div>
                     ) : (
-                      <div className="mt-0.5 text-slate-400">暂无本地缓存，开始检测后将自动保留最新 1 份</div>
+                      <div className="mt-0.5 text-slate-400">暂无本地缓存，开始检测后将自动保留最近 5 份</div>
                     )}
                   </div>
                 </div>
@@ -1123,7 +1593,7 @@ export function App() {
         )}
       </main>
 
-      {/* 弹窗与灯箱 */}
+      {/* 弹窗、抽屉与灯箱 */}
       <ProxyModal
         open={proxyModalOpen}
         value={proxyConfig}
@@ -1137,6 +1607,16 @@ export function App() {
         networkStatus={networkStatus}
         onChange={setEngineSettings}
         onClose={() => setSettingsModalOpen(false)}
+      />
+
+      <HistoryDrawer
+        open={historyDrawerOpen}
+        items={historyList}
+        activeTaskId={activeTask?.id}
+        onSelect={(task) => setActiveTask(task)}
+        onDelete={(taskId) => void handleDeleteHistoryItem(taskId)}
+        onClearAll={() => void handleClearCache()}
+        onClose={() => setHistoryDrawerOpen(false)}
       />
 
       <ImageLightbox

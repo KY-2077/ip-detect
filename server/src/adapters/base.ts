@@ -1,4 +1,4 @@
-import type { Page } from 'playwright';
+import type { Page } from 'playwright-core';
 import type { DetectMode, SiteMeta, SiteSummary } from '../types.js';
 
 /** 站点适配器标准接口（每个站点独立实现，互不耦合） */
@@ -34,6 +34,36 @@ export const COMMON_CLEANUP_CSS = `
     display: none !important;
   }
 `;
+
+/**
+ * 智能等待页面核心结果就绪：一旦选择器出现且正文达到最小有效字符数，仅留短暂稳定期即可截图，
+ * 避免固定死等 3~4.5 秒拖慢整轮检测速度。
+ */
+export async function waitForContentReady(
+  page: Page,
+  options: {
+    selector?: string;
+    minTextLen?: number;
+    timeoutMs?: number;
+    settleMs?: number;
+  } = {},
+): Promise<void> {
+  const { selector, minTextLen = 80, timeoutMs = 7000, settleMs = 650 } = options;
+  await page.waitForLoadState('domcontentloaded');
+  if (selector) {
+    await page.waitForSelector(selector, { timeout: timeoutMs }).catch(() => {});
+  }
+  if (minTextLen > 0) {
+    await page
+      .waitForFunction(
+        (minLen) => (document.body?.innerText || '').trim().length >= minLen,
+        minTextLen,
+        { timeout: Math.min(timeoutMs, 5000) },
+      )
+      .catch(() => {});
+  }
+  await page.waitForTimeout(settleMs);
+}
 
 /** 通用人机验证 / Cloudflare 盾检测（区分全屏/可见拦截与后台备用验证脚本，避免误杀已正常加载的页面） */
 export async function detectCommonChallenge(page: Page): Promise<boolean> {

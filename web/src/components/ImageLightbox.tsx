@@ -19,6 +19,12 @@ interface ImageLightboxProps {
   onSelectSite: (siteId: string) => void;
 }
 
+function getFileExt(url?: string): string {
+  if (!url) return 'jpg';
+  const clean = url.split('?')[0];
+  return clean.endsWith('.png') ? 'png' : 'jpg';
+}
+
 export function ImageLightbox({
   results,
   activeSiteId,
@@ -57,24 +63,42 @@ export function ImageLightbox({
   if (!activeSiteId || !current) return null;
 
   const imgSrc = mode === 'full' ? current.fullImageUrl : current.cardImageUrl;
+  const fileExt = getFileExt(imgSrc);
 
   const handleCopyImage = async () => {
     if (!imgSrc) return;
     try {
       const res = await fetch(imgSrc);
       const blob = await res.blob();
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      // Clipboard API 仅稳定支持 image/png，若原图为 jpeg 则通过离屏 Canvas 转为 PNG 写入剪贴板
+      let pngBlob = blob;
+      if (blob.type !== 'image/png') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        ctx?.drawImage(bitmap, 0, 0);
+        const converted = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, 'image/png'),
+        );
+        if (converted) pngBlob = converted;
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // 部分非 HTTPS 环境剪贴板受限时静默忽略
+      // 部分受限环境剪贴板不可用时静默忽略
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/95 backdrop-blur-md">
+    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 backdrop-blur-md">
       {/* 顶部工具条 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3"
+      >
         <div className="flex items-center gap-3">
           <span className="text-sm font-semibold text-white">{current.siteName}</span>
           <span className="text-xs text-slate-400">
@@ -114,11 +138,28 @@ export function ImageLightbox({
           </div>
 
           <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900 px-1 py-0.5 text-xs text-slate-300">
-            <button type="button" onClick={() => setZoom((z) => Math.max(50, z - 20))} className="p-1">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(50, z - 20))}
+              className="p-1 hover:text-white"
+              title="缩小"
+            >
               <ZoomOut className="h-4 w-4" />
             </button>
-            <span className="w-11 text-center font-mono">{zoom}%</span>
-            <button type="button" onClick={() => setZoom((z) => Math.min(220, z + 20))} className="p-1">
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              className="w-12 text-center font-mono hover:text-white"
+              title="点击还原 100%"
+            >
+              {zoom}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(240, z + 20))}
+              className="p-1 hover:text-white"
+              title="放大"
+            >
               <ZoomIn className="h-4 w-4" />
             </button>
           </div>
@@ -135,11 +176,11 @@ export function ImageLightbox({
           {imgSrc && (
             <a
               href={imgSrc}
-              download={`${current.siteId}_${mode}.png`}
+              download={`${current.siteId}_${mode}.${fileExt}`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
             >
               <Download className="h-3.5 w-3.5" />
-              下载 PNG
+              下载原图
             </a>
           )}
 
@@ -147,19 +188,31 @@ export function ImageLightbox({
             type="button"
             onClick={onClose}
             className="ml-1 rounded-lg bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-white"
-            title="关闭 (Esc)"
+            title="关闭 (Esc 或点击空白处)"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      {/* 主看图区域 */}
-      <div className="relative flex-1 overflow-auto p-6">
+      {/* 主看图区域：点击图片外深色空白背景可直接退出，Ctrl+滚轮或双击图片可快捷缩放 */}
+      <div
+        onClick={onClose}
+        onWheel={(e) => {
+          if (e.ctrlKey) {
+            e.preventDefault();
+            setZoom((z) => (e.deltaY < 0 ? Math.min(240, z + 15) : Math.max(50, z - 15)));
+          }
+        }}
+        className="relative flex-1 cursor-zoom-out overflow-auto p-6"
+      >
         {currentIdx > 0 && (
           <button
             type="button"
-            onClick={() => onSelectSite(readyResults[currentIdx - 1].siteId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectSite(readyResults[currentIdx - 1].siteId);
+            }}
             className="fixed top-1/2 left-4 z-10 -translate-y-1/2 rounded-full border border-slate-700 bg-slate-900/90 p-2.5 text-slate-200 shadow-lg hover:bg-slate-800"
             title="上一个站点 (←)"
           >
@@ -170,7 +223,10 @@ export function ImageLightbox({
         {currentIdx < readyResults.length - 1 && (
           <button
             type="button"
-            onClick={() => onSelectSite(readyResults[currentIdx + 1].siteId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectSite(readyResults[currentIdx + 1].siteId);
+            }}
             className="fixed top-1/2 right-4 z-10 -translate-y-1/2 rounded-full border border-slate-700 bg-slate-900/90 p-2.5 text-slate-200 shadow-lg hover:bg-slate-800"
             title="下一个站点 (→)"
           >
@@ -183,8 +239,14 @@ export function ImageLightbox({
             <img
               src={imgSrc}
               alt={`${current.siteName} 高清截图`}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setZoom((z) => (z === 100 ? 150 : 100));
+              }}
               style={{ width: `${zoom}%`, maxWidth: zoom <= 100 ? '1280px' : 'none' }}
-              className="rounded-xl border border-slate-800 shadow-2xl"
+              className="cursor-default rounded-xl border border-slate-800 shadow-2xl select-none"
+              title="双击切换 100% / 150%，点击四周空白退出"
             />
           </div>
         )}
