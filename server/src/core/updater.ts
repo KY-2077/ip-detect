@@ -103,7 +103,7 @@ export function getAppVersion(): string {
   } catch {
     // 忽略读取失败，回退默认版本号
   }
-  cachedAppVersion = '1.1.0';
+  cachedAppVersion = '1.1.1';
   return cachedAppVersion;
 }
 

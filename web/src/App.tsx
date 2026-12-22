@@ -203,7 +203,7 @@ export function App() {
   const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.1.0');
+  const [appVersion, setAppVersion] = useState('1.1.1');
   const [desktopMode, setDesktopMode] = useState<DesktopMode>('web');
   const [updateSettings, setUpdateSettings] = useState<UpdateSettings>({
     autoCheckOnStartup: true,

@@ -2,27 +2,32 @@ import type { Page } from 'playwright-core';
 import type { SiteSummary } from '../types.js';
 import { COMMON_CLEANUP_CSS, waitForContentReady, type SiteAdapter } from './base.js';
 
-/** 1. ip.net.coffee（本机模式进入 Claude AI IP 检测页；指定 IP 模式进入 /ip/ 评分页并自动输入查询） */
+/** 1. ip.net.coffee（统一按当前任务的 targetIp 进入 /ip/ 深度评分页查询，确保 14 站检测同一个 IP） */
 export const ipNetCoffeeAdapter: SiteAdapter = {
   meta: {
     id: 'ip-net-coffee',
     name: 'IP.net.coffee',
-    url: 'https://ip.net.coffee/claude/',
+    url: 'https://ip.net.coffee/ip/',
     domain: 'ip.net.coffee',
     category: 'comprehensive',
-    description: '本机模式展示 Claude AI IP 检测页；指定 IP 模式自动执行 IP 深度评分查询',
+    description: '综合 IP 纯净度与深度风险评分',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
   },
-  buildUrl: (mode) =>
-    mode === 'local' ? 'https://ip.net.coffee/claude/' : 'https://ip.net.coffee/ip/',
-  performSearch: async (page: Page, ip: string, mode) => {
-    if (mode !== 'custom' || !ip) return;
-    const input = page.locator('#ip-input').first();
+  buildUrl: () => 'https://ip.net.coffee/ip/',
+  performSearch: async (page: Page, ip: string) => {
+    if (!ip) return;
+    const alreadyShowing = await page
+      .evaluate((target) => (document.body?.innerText || '').includes(target), ip)
+      .catch(() => false);
+    if (alreadyShowing) return;
+
+    const input = page.locator('#ip-input, input[type="text"], input[placeholder*="IP" i]').first();
     if (await input.isVisible({ timeout: 6000 }).catch(() => false)) {
+      await input.click();
       await input.fill(ip);
-      const searchBtn = page.locator('#search-btn').first();
+      const searchBtn = page.locator('#search-btn, button:has-text("查询"), button[type="submit"]').first();
       if (await searchBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
         await searchBtn.click();
       } else {
@@ -36,7 +41,7 @@ export const ipNetCoffeeAdapter: SiteAdapter = {
           { timeout: 10000 },
         )
         .catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(1500);
     }
   },
   waitForReady: async (page: Page) => {
@@ -95,7 +100,7 @@ export const ipinfoAdapter: SiteAdapter = {
     url: 'https://ipinfo.io/',
     domain: 'ipinfo.io',
     category: 'geo',
-    description: '权威 IP 归属地、ASN、隐私/托管与路由信息',
+    description: '归属地、ASN 与隐私/托管检测',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -109,6 +114,14 @@ export const ipinfoAdapter: SiteAdapter = {
       timeoutMs: 8000,
       settleMs: 800,
     });
+    // 自动关闭底部隐私确认横幅，避免遮挡 IPinfo 结果区
+    const understandBtn = page
+      .locator('button:has-text("I understand"), button:has-text("Accept")')
+      .first();
+    if (await understandBtn.isVisible({ timeout: 800 }).catch(() => false)) {
+      await understandBtn.click().catch(() => {});
+      await page.waitForTimeout(250);
+    }
   },
   cleanupCss: `${COMMON_CLEANUP_CSS}
     header, nav { position: static !important; }
@@ -157,7 +170,7 @@ export const ping0Adapter: SiteAdapter = {
     url: 'https://ping0.cc/ip',
     domain: 'ping0.cc',
     category: 'risk',
-    description: 'IP 风控值、原生/广播判定、家庭宽带与共享人数检测',
+    description: '风控值、原生/广播与家宽检测',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -224,7 +237,7 @@ export const scamalyticsAdapter: SiteAdapter = {
     url: 'https://scamalytics.com/ip',
     domain: 'scamalytics.com',
     category: 'risk',
-    description: '国际主流欺诈分（Fraud Score）与高危代理黑名单评分',
+    description: '国际欺诈分与黑名单风险评分',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -276,21 +289,35 @@ export const ippureAdapter: SiteAdapter = {
     url: 'https://ippure.com/',
     domain: 'ippure.com',
     category: 'risk',
-    description: 'IP 纯净度评分、住宅/机房属性与风险画像检测',
+    description: '纯净度系数、住宅/机房属性',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
   },
   buildUrl: () => 'https://ippure.com/',
-  performSearch: async (page: Page, ip: string, mode) => {
-    // 仅在「指定 IP 模式」下才执行输入框填表查询；本机出口模式直接保持页面原生实时连接检测
-    if (mode !== 'custom' || !ip) return;
+  performSearch: async (page: Page, ip: string) => {
+    // 统一按当前任务 targetIp 查询，避免规则分流导致与其他站点测出不同 IP
+    if (!ip) return;
     await page
       .waitForSelector('input[type="text"], input[type="search"], input[placeholder*="IP" i], input', {
         timeout: 5000,
       })
       .catch(() => {});
-    await page.waitForTimeout(800);
+    // 等待首页自动识别当前出口 IP 完成后再判断是否需要重查，避免刚填完被前端覆盖
+    await page
+      .waitForFunction(
+        () => /\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(document.body?.innerText || ''),
+        undefined,
+        { timeout: 5000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(500);
+
+    const alreadyShowing = await page
+      .evaluate((target) => (document.body?.innerText || '').includes(target), ip)
+      .catch(() => false);
+    if (alreadyShowing) return;
+
     const input = page
       .locator('input[type="text"], input[type="search"], input[placeholder*="IP" i], input')
       .first();
@@ -357,7 +384,7 @@ export const ipSbAdapter: SiteAdapter = {
     url: 'https://ip.sb/',
     domain: 'ip.sb',
     category: 'geo',
-    description: '极速免验证 IP 归属地、ASN、ISP 与经纬度查询（全模式直达）',
+    description: '极速归属地、ASN 与运营商查询',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,

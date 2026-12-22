@@ -2,15 +2,28 @@ import type { Page } from 'playwright-core';
 import type { SiteSummary } from '../types.js';
 import { COMMON_CLEANUP_CSS, waitForContentReady, type SiteAdapter } from './base.js';
 
-/** 辅助方法：尝试在页面常见 IP 输入框中填入目标 IP 并提交 */
+/** 辅助方法：仅当页面尚未显示目标 IP 时，自动在常见 IP 输入框中填入并提交查询 */
 async function tryFillAndSubmitIp(page: Page, ip: string): Promise<void> {
   if (!ip) return;
   const selector =
     'input[name="ip" i], input[id*="ip" i], input[placeholder*="IP" i], input[placeholder*="address" i], input[type="search"], input[type="text"]';
   await page.waitForSelector(selector, { timeout: 4500 }).catch(() => {});
-  await page.waitForTimeout(600);
-  const input = page.locator(selector).first();
+  // 等待站点自动探测完成（若已渲染 IP 且等于目标 IP，直接跳过重查节省时间）
+  await page
+    .waitForFunction(
+      () => /\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(document.body?.innerText || ''),
+      undefined,
+      { timeout: 4500 },
+    )
+    .catch(() => {});
+  await page.waitForTimeout(500);
 
+  const alreadyShowing = await page
+    .evaluate((target) => (document.body?.innerText || '').includes(target), ip)
+    .catch(() => false);
+  if (alreadyShowing) return;
+
+  const input = page.locator(selector).first();
   if (await input.isVisible({ timeout: 3000 }).catch(() => false)) {
     await input.click();
     await input.fill(ip);
@@ -30,14 +43,14 @@ async function tryFillAndSubmitIp(page: Page, ip: string): Promise<void> {
       .waitForFunction(
         (target) => (document.body?.innerText || '').includes(target),
         ip,
-        { timeout: 8000 },
+        { timeout: 9000 },
       )
       .catch(() => {});
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(1200);
   }
 }
 
-/** 7. ipleak.net（本机模式测 DNS/WebRTC 泄露；指定 IP 模式直达 ipleak.net/{ip} 查目标 IP 详情） */
+/** 7. ipleak.net（统一按当前任务 targetIp 直达 ipleak.net/{ip} 查询，确保 14 站 IP 一致） */
 export const ipleakAdapter: SiteAdapter = {
   meta: {
     id: 'ipleak',
@@ -45,25 +58,26 @@ export const ipleakAdapter: SiteAdapter = {
     url: 'https://ipleak.net/',
     domain: 'ipleak.net',
     category: 'leak',
-    description: '本机 DNS/WebRTC 泄露检测，同时支持指定 IP 归属与网络查询',
+    description: 'IP 归属、DNS 与泄露检测',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
   },
-  buildUrl: (mode, ip) =>
-    mode === 'custom' && ip ? `https://ipleak.net/${encodeURIComponent(ip)}` : 'https://ipleak.net/',
+  buildUrl: (_mode, ip) =>
+    ip ? `https://ipleak.net/${encodeURIComponent(ip)}` : 'https://ipleak.net/',
   waitForReady: async (page: Page) => {
     await page.waitForLoadState('domcontentloaded');
     await page
       .waitForFunction(
         () =>
           /DNS Address\s*-\s*\d+/i.test(document.body?.innerText || '') ||
-          (document.body?.innerText || '').trim().length > 260,
+          /Your IP Address[\s\S]{0,80}(?:\d{1,3}\.){3}\d{1,3}/i.test(document.body?.innerText || '') ||
+          /IP Address Details[\s\S]{0,160}\bAS\d+\b/i.test(document.body?.innerText || ''),
         undefined,
-        { timeout: 6500 },
+        { timeout: 9000 },
       )
       .catch(() => {});
-    await page.waitForTimeout(1100);
+    await page.waitForTimeout(1200);
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['#your_ip', '.container', 'main'],
@@ -94,7 +108,7 @@ export const ipQualityScoreAdapter: SiteAdapter = {
     url: 'https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test',
     domain: 'ipqualityscore.com',
     category: 'risk',
-    description: '国际权威欺诈评分（Fraud Score）、代理/VPN/机器人检测',
+    description: '欺诈评分与代理/VPN/机器人检测',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -168,7 +182,7 @@ export const ip2locationAdapter: SiteAdapter = {
     url: 'https://www.ip2location.com/demo',
     domain: 'ip2location.com',
     category: 'geo',
-    description: '使用类型（ISP/DCH）、代理类型与精确归属地数据库',
+    description: '使用类型（ISP/机房）与归属地',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -221,7 +235,7 @@ export const bgpHeAdapter: SiteAdapter = {
     url: 'https://bgp.he.net/',
     domain: 'bgp.he.net',
     category: 'geo',
-    description: 'Hurricane Electric 权威 BGP 路由、ASN 归属与 RBL 黑名单检测（免验证）',
+    description: 'BGP 路由、ASN 与 RBL 黑名单',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -262,7 +276,7 @@ export const ipApiComAdapter: SiteAdapter = {
     url: 'https://ip-api.com/',
     domain: 'ip-api.com',
     category: 'geo',
-    description: '高频稳定 IP 地理位置、ISP、ASN 与组织信息查询（免验证）',
+    description: '地理位置、ISP、ASN 与代理标记',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
@@ -275,10 +289,17 @@ export const ipApiComAdapter: SiteAdapter = {
       .waitForFunction(
         () => /"query"\s*:/.test(document.body?.innerText || ''),
         undefined,
-        { timeout: 6500 },
+        { timeout: 7500 },
       )
       .catch(() => {});
-    await page.waitForTimeout(650);
+    // 滚动到实际查询结果区（避免首屏只截取顶部宣传 Hero 横幅）
+    await page
+      .evaluate(() => {
+        const el = document.querySelector('#demo') || document.querySelector('pre');
+        el?.scrollIntoView({ behavior: 'instant', block: 'start' });
+      })
+      .catch(() => {});
+    await page.waitForTimeout(700);
   },
   cleanupCss: COMMON_CLEANUP_CSS,
   clipSelectors: ['#demo', 'main', '.container'],
@@ -309,25 +330,30 @@ export const ipApiComAdapter: SiteAdapter = {
   },
 };
 
-/** 12. ipfinal.com（全模式支持：本机访问首页；指定 IP 自动进入 /ip 页并提交查询） */
+/** 12. ipfinal.com（统一进入 /ip 页并按 targetIp 查询，确保 14 站 IP 一致） */
 export const ipfinalAdapter: SiteAdapter = {
   meta: {
     id: 'ipfinal',
     name: 'IPFinal',
-    url: 'https://ipfinal.com/',
+    url: 'https://ipfinal.com/ip',
     domain: 'ipfinal.com',
     category: 'comprehensive',
-    description: '综合 IP 纯净度评分、原生/住宅识别与滥用源检测',
+    description: '纯净度评分、原生与住宅识别',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
   },
-  buildUrl: (mode) => (mode === 'custom' ? 'https://ipfinal.com/ip' : 'https://ipfinal.com/'),
-  performSearch: async (page: Page, ip: string, mode) => {
-    if (mode !== 'custom' || !ip) return;
+  buildUrl: () => 'https://ipfinal.com/ip',
+  performSearch: async (page: Page, ip: string) => {
+    if (!ip) return;
     const selector = 'input[placeholder*="IP" i], input[placeholder*="1.1.1.1"], input[type="text"]';
     await page.waitForSelector(selector, { timeout: 5000 }).catch(() => {});
     await page.waitForTimeout(600);
+    const alreadyShowing = await page
+      .evaluate((target) => (document.body?.innerText || '').includes(target), ip)
+      .catch(() => false);
+    if (alreadyShowing) return;
+
     const input = page.locator(selector).first();
     if (await input.isVisible({ timeout: 3000 }).catch(() => false)) {
       await input.click();
@@ -340,7 +366,7 @@ export const ipfinalAdapter: SiteAdapter = {
           { timeout: 9000 },
         )
         .catch(() => {});
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(1200);
     }
   },
   waitForReady: async (page: Page) => {
@@ -357,8 +383,12 @@ export const ipfinalAdapter: SiteAdapter = {
     try {
       const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 3500));
       const asnMatch = text.match(/\bAS\d+\b/);
-      const scoreMatch = text.match(/纯净度评分[\s\S]{0,40}?\b(\d{1,3})\b/);
-      const score = scoreMatch ? Number(scoreMatch[1]) : null;
+      // 严格匹配「纯净度评分」紧邻的 0~100 分值或「X / 100」，避免误抓步骤编号或图标数字
+      const scoreMatch =
+        text.match(/纯净度评分\s*[:：]?\s*(\d{1,3})\s*(?:\/\s*100|分)/i) ||
+        text.match(/(\d{1,3})\s*\/\s*100\s*(?:极度纯净|非常纯净|纯净|良好|一般|风险|高危)?/);
+      const rawScore = scoreMatch ? Number(scoreMatch[1]) : null;
+      const score = rawScore !== null && rawScore <= 100 ? rawScore : null;
       const tags: string[] = [];
       if (text.includes('原生 IP')) tags.push('原生 IP');
       if (text.includes('住宅宽带') || text.includes('住宅 IP')) tags.push('住宅宽带');
@@ -389,8 +419,8 @@ export const cleanipAdapter: SiteAdapter = {
     defaultEnabled: true,
   },
   buildUrl: () => 'https://cleanip.io/',
-  performSearch: async (page: Page, ip: string, mode) => {
-    if (mode === 'custom') await tryFillAndSubmitIp(page, ip);
+  performSearch: async (page: Page, ip: string) => {
+    await tryFillAndSubmitIp(page, ip);
   },
   waitForReady: async (page: Page) => {
     await waitForContentReady(page, {
@@ -425,14 +455,14 @@ export const ipkkAdapter: SiteAdapter = {
     url: 'https://ipkk.com/',
     domain: 'ipkk.com',
     category: 'comprehensive',
-    description: 'IP 归属、人机流量占比、ASN 滥用率与综合纯净度查询',
+    description: '人机流量比、ASN 滥用与纯净度',
     supportsCustomIp: true,
     implemented: true,
     defaultEnabled: true,
   },
   buildUrl: () => 'https://ipkk.com/',
-  performSearch: async (page: Page, ip: string, mode) => {
-    if (mode === 'custom') await tryFillAndSubmitIp(page, ip);
+  performSearch: async (page: Page, ip: string) => {
+    await tryFillAndSubmitIp(page, ip);
   },
   waitForReady: async (page: Page) => {
     await page.waitForLoadState('domcontentloaded');
