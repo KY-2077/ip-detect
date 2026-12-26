@@ -1,5 +1,9 @@
 # IP Detect — 多源 IP 纯净度检测与可视化聚合工具
 
+<p align="left">
+  <strong>简体中文</strong> | <a href="./README.en.md">English</a>
+</p>
+
 > [!IMPORTANT]
 > **非商用与禁售声明**：本项目采用 **非商用开源协议（[LICENSE](./LICENSE)）** 发布，**仅供个人学习、技术研究与非营利性网络自查使用**。**严禁任何个人或机构将本项目（含源码及打包 `.exe`）用于商业盈利、二次倒卖、付费分发或捆绑销售！**
 
